@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { performance } from "node:perf_hooks";
@@ -134,6 +135,7 @@ export function evaluateSingleSiteInTemp(
     const childEnv: NodeJS.ProcessEnv = { ...process.env, NODE_NO_WARNINGS: "1" };
     delete childEnv.NODE_TEST_CONTEXT;
     delete childEnv.NODE_TEST_WORKER_ID;
+    delete childEnv.NODE_V8_COVERAGE;
     const run = spawnSync(process.execPath, ["--test", ...testJsPaths], {
       cwd: tmpWorkspaceDir,
       encoding: "utf8",
@@ -168,6 +170,24 @@ export function evaluateSingleSiteInTemp(
   }
 }
 
+export function copyDistWithoutSourceMaps(srcDistDir: string, dstDistDir: string): void {
+  fs.mkdirSync(dstDistDir, { recursive: true });
+  for (const entry of fs.readdirSync(srcDistDir, { withFileTypes: true })) {
+    const srcPath = path.join(srcDistDir, entry.name);
+    const dstPath = path.join(dstDistDir, entry.name);
+    if (entry.isDirectory()) {
+      copyDistWithoutSourceMaps(srcPath, dstPath);
+    } else if (entry.name.endsWith(".map")) {
+      continue;
+    } else if (entry.name.endsWith(".js")) {
+      const content = fs.readFileSync(srcPath, "utf8").replace(/\r?\n?\/\/# sourceMappingURL=.*$/m, "");
+      fs.writeFileSync(dstPath, content, "utf8");
+    } else {
+      fs.copyFileSync(srcPath, dstPath);
+    }
+  }
+}
+
 export function runMutationCohort(
   sites: readonly MutationSite[],
   options: RunnerOptions
@@ -182,7 +202,7 @@ export function runMutationCohort(
   const tmpWork = fs.mkdtempSync(path.join(options.tmpParentDir, "crucible-mut-"));
 
   try {
-    fs.cpSync(path.join(options.rootDir, "dist"), path.join(tmpWork, "dist"), { recursive: true });
+    copyDistWithoutSourceMaps(path.join(options.rootDir, "dist"), path.join(tmpWork, "dist"));
     fs.copyFileSync(path.join(options.rootDir, "package.json"), path.join(tmpWork, "package.json"));
 
     const testDir = path.join(tmpWork, "dist", "test");
@@ -200,6 +220,7 @@ export function runMutationCohort(
     const preflightEnv: NodeJS.ProcessEnv = { ...process.env, NODE_NO_WARNINGS: "1" };
     delete preflightEnv.NODE_TEST_CONTEXT;
     delete preflightEnv.NODE_TEST_WORKER_ID;
+    delete preflightEnv.NODE_V8_COVERAGE;
     const preflight = spawnSync(process.execPath, ["--test", ...testJsPaths], {
       cwd: tmpWork,
       encoding: "utf8",
@@ -252,7 +273,7 @@ if (isDirectEntry) {
   const sample = selectStratifiedSample(discovered.sites, sampleSize);
   const cohort = runMutationCohort(sample, {
     rootDir,
-    tmpParentDir: path.resolve("D:\\ns26\\tmp"),
+    tmpParentDir: path.resolve(process.env.CRUCIBLE_TMP_DIR ?? os.tmpdir()),
     timeoutMs: 15_000,
   });
 

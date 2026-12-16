@@ -1,22 +1,178 @@
-## NightShift Crucible
+# NightShift Crucible
 
-A standalone TypeScript CLI order allocator with UTC-minute cutoffs.
+An autonomous overnight mutation-hardening and verification harness built in TypeScript on **Omega** (`@future-agi/omega-core`, `@future-agi/omega-sdk`, `@future-agi/omega-memory`), **Tirion CLI**, and **SonarQube Cloud** (fail-closed promotion gate), targeting a standalone deterministic UTC-minute order fulfillment allocator.
 
-### Example
-- Stock 3+2, order 5: 1 min before cutoff allocates 5, exact cutoff allocates 0.
+- **License:** MIT (`LICENSE`)
+- **Runtime:** Node.js 24+ (built-in `node:sqlite`, `node:test`, `--experimental-test-coverage`)
+- **Cost & Privacy:** `$0.00`, 100% local inference via Ollama loopback (`127.0.0.1:11434/v1`) and Tirion CLI in isolated git worktrees; offline runs make zero external network requests.
 
-### Install
-- npm install nightshift-crucible
+---
 
-### Run
-- nightshift-crucible --stock 3+2 --order 5
+## 1. Quickstart & Judge Pull-the-Plug Verification
 
-### Stop
-- nightshift-crucible stop
+From a clean clone (no Ollama, Tirion, or cloud tokens required for the deterministic recovery & verification contract):
 
-### Resume
-- nightshift-crucible resume
+```bash
+npm ci
+npm test
+```
 
-### Limits
-- Maximum stock and order values: 100
-- Cutoff time resolution: minute
+### Live Crash-Recovery ("Pull the Plug") Contract
+
+1. Pick a fresh UUID (for example `11111111-2222-4333-8444-555555555555`) and start the deterministic Omega 6-stage verification run:
+   ```bash
+   npm run judge -- --run-id <UUID>
+   ```
+   The process immediately prints its PID and active stage:
+   ```text
+   CRUCIBLE_PID=<PID> RUN_ID=<UUID> MODE=judge EPOCH=1 RESUMED=false
+   [judge] PID=<PID> item=0 step=verify target=...
+   ```
+2. While `verify` is executing, open a second terminal and hard-kill **only that printed Node PID**:
+   - **Windows (PowerShell / cmd):**
+     ```powershell
+     taskkill.exe /PID <PID> /T /F
+     ```
+   - **Linux / macOS:**
+     ```bash
+     kill -9 <PID>
+     ```
+3. Confirm the process has terminated, then re-run the **exact same command with the exact same `<UUID>`**:
+   ```bash
+   npm run judge -- --run-id <UUID>
+   ```
+   The runner detects the dead PID, increments `lock_epoch`, validates SQLite WAL integrity and input hashes, resumes from the last committed Omega checkpoint without re-executing `DONE` or `RECEIVED` steps, and completes cleanly.
+4. Independently audit the SQLite ledger and derived JSONL log:
+   ```bash
+   npm run audit -- --run-id <UUID>
+   ```
+5. Generate the self-contained 07:00 AM morning briefing report (`runs/morning-report.html`):
+   ```bash
+   npm run report -- --run-id <UUID>
+   ```
+
+### Audit Pass Criteria (`npm run audit`)
+
+`npm run audit` exits `0` only when **all** invariants hold simultaneously:
+- `dbIntegrityOk === true` (`PRAGMA integrity_check` returns `ok`)
+- `runCompleted === true`
+- `extraStartAfterDone === 0` (zero re-execution of steps already committed `DONE`)
+- `resultHashInvariant === true` (stored output matches canonical SHA-256 hash)
+- `maxDonePerKey <= 1` and `maxEffectsPerKey <= 1` per idempotency key
+- `missingOrDuplicateCheckpointSeq === 0` and `missingOrDuplicateEventSeq === 0`
+- `hashChainValid === true` (contiguous SHA-256 checkpoint chain from `GENESIS`)
+- `accountingMatches === true` (`expectedItems === done + rejected + heldOrQuarantined`) and `activeItems === 0`
+- `mainUnchanged === true` (`git rev-parse HEAD` equals recorded `baseSha`)
+- `jsonlMatchesDb === true` (`runs/<runId>.jsonl` matches SQLite `events` row-for-row)
+
+Restarting an already completed `<UUID>` executes `0` new work (`"alreadyCompleted": true, "newWorkExecuted": 0`) and leaves `runs/<runId>.jsonl` byte-identical. Launching a second concurrent runner on an active `<UUID>` is rejected with exit code `3`.
+
+---
+
+## 2. Target Product: Deterministic Order Allocator CLI
+
+The hardened domain library (`src/domain/`, `src/cli/`) processes JSONL order events (`ALLOCATE`, `RESERVE`, `CONFIRM_RESERVATION`, `RELEASE_RESERVATION`, `CANCEL`, `EXPIRE_RESERVATIONS`) against warehouse stock and UTC-minute cutoff/holiday schedules:
+
+- **Integer UTC minutes & integer quantities**, deterministic warehouse tie-breaking by ascending warehouse ID.
+- **Cutoff boundary rule:** order is eligible strictly before cutoff (`orderMinuteUtc < cutoffMinuteUtc`).
+  - Example: stock `WH-A: 2` + `WH-B: 3` (cutoff `600`), order quantity `5`:
+    - At minute `599` (1 min before cutoff): allocates `5` (`WH-A: 2`, `WH-B: 3`), shortage `0`.
+    - At minute `600` (exact cutoff): allocates `0`, status `REJECTED`, reason `PAST_CUTOFF`.
+- **Idempotent replay:** duplicate `eventId` with identical payload returns the cached decision without double-applying stock mutations; conflicting payload for a seen `eventId` is rejected.
+- **Conservation law:** `initialStock === available + reserved + netShipped + quarantined` with zero negative counters.
+
+Run the CLI directly:
+
+```bash
+npm run cli -- --config <warehouses.json> --events <events.jsonl>
+```
+
+---
+
+## 3. Full Autonomous Shift (`npm run shift`) with Local Ollama & Tirion
+
+`npm run judge` verifies crash-recovery, 4-gate anti-cheat checking, and ledger invariants with zero model dependencies. To run the full local LLM + Tirion integration:
+
+1. Start local Ollama bound to loopback (`127.0.0.1:11434`) with a local coder model (for example `ns-coder` built from `qwen2.5-coder:3b` with `num_ctx 16384`):
+   ```bash
+   ollama serve
+   ```
+2. Verify local Omega tool calling and loopback isolation (`externalEndpoints: []`):
+   ```bash
+   npm run probe -- --cases 3
+   ```
+3. Ensure `tirion` is installed and reachable on `PATH` (or set `TIRION_BIN`), then run an autonomous shift or throughput calibration:
+   ```bash
+   npm run shift -- --run-id <UUID>
+   npm run calibrate -- --run-id <UUID>
+   ```
+
+### Coverage & LCOV Generation
+
+Generate real TypeScript-mapped LCOV coverage (`coverage/lcov.info`) using Node 24's built-in `--experimental-test-coverage` + `--enable-source-maps` (zero third-party coverage packages):
+
+```bash
+npm run test:coverage
+```
+
+This verifies that combined `src/domain/` + `src/cli/` line coverage is `>= 80%` and normalizes `SF:` paths to POSIX `src/**/*.ts` for SonarQube Cloud (`sonar-project.properties`).
+
+### Environment Variables (100% Portable Defaults)
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `TIRION_BIN` | `"tirion"` | Path or command name for the Tirion CLI binary |
+| `TIRION_INSTRUCTIONS_FILE` | *(unset)* | Optional concise instructions file passed to Tirion if present |
+| `CRUCIBLE_STATE_DIR` | `.crucible-state/` | Local SQLite WAL ledger, locks, and step receipts directory |
+| `CRUCIBLE_TMP_DIR` | `os.tmpdir()` | Parent directory for ephemeral git worktrees and verification sandboxes |
+| `CRUCIBLE_OLLAMA_URL` | `http://127.0.0.1:11434/v1` | Loopback OpenAI-compatible local Ollama endpoint (non-loopback blocked) |
+| `OMEGA_LOCAL_MODEL` | `"ns-coder"` | Local Ollama model ID used by Omega agents |
+| `SONAR_PROJECT_KEY` | *(unset)* | SonarQube Cloud project key (when unset, gate stays fail-closed `PENDING_LOCAL`) |
+| `SONAR_TOKEN` | *(unset)* | SonarQube Cloud Bearer token for read-only issue/gate queries |
+| `SONAR_PR` / `SONAR_BRANCH` | `main` | Pull request number or branch bound to the SonarQube Cloud analysis |
+| `SONAR_HOST_URL` | `https://sonarcloud.io` | SonarQube Cloud base URL (overridable to `127.0.0.1` for local mock tests) |
+
+---
+
+## 4. Architecture & 4-Gate Anti-Cheat Verification
+
+```text
+  [1. Scout]  -->  [2. Plan]  -->  [3. Patch]  -->  [4. Verify]  -->  [5. Gate]  -->  [6. Handover]
+   AST M1-M5       Omega Triage    Tirion CLI       4-Gate Read-Only  SonarQube Cloud  Morning Report
+   & Oracle        (127.0.0.1)     Git Worktree     Anti-Cheat Suite  Fail-Closed SHA  (runs/*.html)
+```
+
+1. **Durable 6-Stage Omega Relay (`src/crucible/ledger.ts`, `src/crucible/crew.ts`):**
+   - Single-file SQLite WAL (`PRAGMA synchronous = FULL`, single writer, PID lock + monotonic `lock_epoch` fencing).
+   - Canonical SHA-256 `itemId = H([baseSha, kind, targetKey, seed, policyHash])` and `idempotencyKey = ns1/<runId>/<itemId>/<step>/<inputHash>`.
+   - Each stage commits `INTENT` before execution, persists isolated artifacts and `RECEIVED` immediately after execution, and atomically commits the Omega `after_superstep` checkpoint + `DONE` + effect receipt + derived JSONL event in one transaction.
+2. **Compiler-API Single-Node Mutator (`src/crucible/mutator.ts`, `src/crucible/mutator-runner.ts`):**
+   - Five strict type-checked operators (`M1` numeric `<`/`<=`/`>`/`>=`, `M2` pure boolean `&&`/`||`, `M3` single null/undefined `===`/`!==` guard, `M4` integer `+`/`-`, `M5` non-literal sync boolean return negation) applied via in-memory overlay with immutable `src/`.
+3. **Independent Read-Only 4-Gate Anti-Cheat Verifier (`src/crucible/verifier.ts`):**
+   - **Gate 1 — `SCOPE`:** enforces pre-registered `allowedPaths`, `<= 60` total diff lines, max 1 new test file (or 1 function + 1 regression file for fixes), and blocks deletes/renames/symlinks/config edits.
+   - **Gate 2 — `TEST_PRESERVATION`:** verifies SHA-256 identity of existing tests, helpers, and `package.json`, ensures zero missing baseline test IDs and non-decreasing assertion counts, and blocks `.skip`/`.only`/`.todo`, `@ts-ignore`, `eslint-disable`, `NOSONAR`, snapshot updates, empty `catch`, and vacuous assertions via AST & comment scanning.
+   - **Gate 3 — `FIX_INTEGRITY`:** rejects removed exports, decreased validation guards, `process.env` / hardcoded case branches in `src/`, and target mocking; compiles cleanly and passes full suite + 2 unseen-seed property runs + zero kill regressions.
+   - **Gate 4 — `KILL_PROOF`:** proves new tests pass on clean base and fail with `AssertionError` on the exact target mutant (while baseline suite still passes on the mutant); for product fixes, proves the regression fails on unpatched base and passes on patched candidate.
+4. **Fail-Closed SonarQube Cloud Promotion Gate (`src/crucible/sonar.ts`, `.github/workflows/sonar.yml`):**
+   - Uses default SonarQube Cloud Quality Gate with zero custom exclusions (`sonar-project.properties`).
+   - Binds `projectKey + baseSha + headSha + analysisId + gateStatus + utc` via SonarQube Cloud Web API (`/api/qualitygates/project_status`, `/api/project_analyses/search`, `/api/project_pull_requests/list`, `/api/issues/search`, `/api/hotspots/search`, `/api/measures/component`).
+   - Fail-closed: blocks promotion on `NONE`, `ERROR`, `NOT_COMPUTED`, `WARN`, HTTP/network errors, base branch drift, stale analyzed SHA, any unreviewed security hotspot (`TO_REVIEW`), or new-code coverage `< 80%` / duplication `> 3%` / new bugs or vulnerabilities `> 0` / maintainability below `A` (catching `< 20`-line diffs where default gate conditions may be skipped).
+   - Nighttime workers hold zero remote write or merge permissions; unanalyzed local candidates stay `LOCAL_VERIFIED_PENDING_SONAR` until CI analyzes the exact SHA.
+
+---
+
+## 5. Honest Scope & Known Limits
+
+- **Deterministic judge path vs. full LLM shift:** `npm run judge` runs without Ollama or Tirion to make crash-recovery and 4-gate verification reproducible on any machine. End-to-end local model triage and Tirion worktree editing are exercised separately via `npm run probe`, `npm run calibrate`, and `npm run shift`.
+- **OS measurement boundary:** The 17/17 hard-kill crash-recovery matrix (`test/crucible-recovery.test.ts`: 5 crash hooks x 3 repetitions + completed-run restart + concurrent-runner rejection) was measured on Windows using `taskkill.exe /PID <PID> /T /F`. POSIX `kill -9` uses `process.kill(pid, "SIGKILL")` on the same code path but was not directly measured on a Linux/macOS host during development.
+- **Subprocess cleanup:** On Windows, `taskkill /T /F` terminates the full child tree; on POSIX systems, orphaned grandchildren depend on OS process-group isolation.
+- **External side-effect boundary:** Exact once-only invocation of an external CLI cannot be mathematically guaranteed if the host loses power mid-call. If a `patch` step dies after writing `external.invoked` and before recording a valid `RECEIVED` receipt, resume quarantines the item rather than re-invoking Tirion blindly.
+- **Local hardware budget:** Unattended `shift` mode monitors host memory and halts cleanly (`HOLD`) if free RAM drops below `4.0 GB`. SQLite state (`.crucible-state/`) and raw logs (`runs/`) are gitignored by default.
+
+---
+
+## 6. AI Tooling Disclosure (Rule 03)
+
+- **Tirion CLI** (local Ollama `ns-coder`): used to implement product CLI/domain code, targeted boundary tests, and isolated worktree edits during development and throughput calibration.
+- **Omega** (`@future-agi/omega-core`, `@future-agi/omega-sdk`, `@future-agi/omega-memory`): orchestrates the 6-stage durable workflow relay, checkpoint recovery, and local mutation-triage tool calling.
+- **Auxiliary AI assistance:** Planning, architecture review, verification harness scaffolding, and documentation editing were assisted by LLM coding assistants. All code, tests, coverage numbers, and recovery runs were executed and verified locally on this repository.

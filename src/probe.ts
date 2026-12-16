@@ -4,7 +4,7 @@ import { createOmega, agent, tool } from "@future-agi/omega-sdk";
 import { ChatCompletionsCompatibleProvider, type JsonObject } from "@future-agi/omega-core";
 import { allocateOrder, type AllocationResult, type Warehouse } from "./allocator.js";
 
-const BASE_URL = process.env.OMEGA_LOCAL_BASE_URL ?? "http://127.0.0.1:11434/v1";
+const BASE_URL = process.env.CRUCIBLE_OLLAMA_URL ?? process.env.OMEGA_LOCAL_BASE_URL ?? "http://127.0.0.1:11434/v1";
 const MODEL_NAME = process.env.OMEGA_LOCAL_MODEL ?? "ns-coder";
 
 const PROBE_WAREHOUSES: readonly Warehouse[] = [

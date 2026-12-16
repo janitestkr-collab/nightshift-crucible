@@ -5,5 +5,10 @@ dist/
 *.db
 *.db-wal
 *.db-shm
+*.sqlite*
+.crucible-state/
+coverage/
+*.lcov
+.scannerwork/
 runs/
 tmp/

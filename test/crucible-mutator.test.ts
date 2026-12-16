@@ -1,13 +1,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { discoverMutationSites, summarizeCohort, type MutationRunResult } from "../src/crucible/mutator.js";
 import { loadProjectCompilerOptions } from "../src/crucible/mutator-runner.js";
 
 test("mutator: enforces exact M1-M5 exclusions (strings, side-effects, compound if, async, literals)", () => {
   const rootDir = process.cwd();
-  const tmpDir = fs.mkdtempSync(path.join("D:\\ns26\\tmp", "crucible-mut-unit-"));
+  const tmpParent = path.resolve(process.env.CRUCIBLE_TMP_DIR ?? os.tmpdir());
+  fs.mkdirSync(tmpParent, { recursive: true });
+  const tmpDir = fs.mkdtempSync(path.join(tmpParent, "crucible-mut-unit-"));
   try {
     const sampleFile = path.join(tmpDir, "sample.ts");
     fs.writeFileSync(

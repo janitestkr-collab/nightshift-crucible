@@ -5,11 +5,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { buildIsolatedEnv, type CrashHookName } from "../src/crucible/crew.js";
-import { isProcessAlive, type AuditReport, type LedgerEvent } from "../src/crucible/ledger.js";
+import { isProcessAlive, resolveDefaultStateDir, type AuditReport, type LedgerEvent } from "../src/crucible/ledger.js";
 
 const ROOT_DIR = process.cwd();
 const RUNNER_JS = path.join(ROOT_DIR, "dist", "src", "crucible", "runner.js");
-const TEST_STATE_DIR = path.resolve("D:\\ns26\\state\\test-recovery");
+const TEST_STATE_DIR = path.join(resolveDefaultStateDir(), "test-recovery");
 
 const HOOKS: readonly CrashHookName[] = [
   "post-INTENT",

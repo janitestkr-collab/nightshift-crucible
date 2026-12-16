@@ -16,6 +16,7 @@ import {
   computeItemId,
   resolveDefaultDbPath,
   resolveDefaultStateDir,
+  resolveDefaultTmpDir,
   type QueueItemSeed,
 } from "./ledger.js";
 import {
@@ -33,6 +34,7 @@ import {
 import { generateMorningReportFromJsonl } from "./morning-report.js";
 import { createOverlayTypeChecker, discoverMutationSites } from "./mutator.js";
 import {
+  copyDistWithoutSourceMaps,
   evaluateSingleSiteInTemp,
   listDomainTargetFiles,
   loadProjectCompilerOptions,
@@ -160,7 +162,7 @@ async function runJudgeOrShift(mode: "judge" | "shift", argv: readonly string[])
   const repoDir = process.cwd();
   const stateDirArg = parseArgValue(argv, "--state-dir");
   const { stateDir, dbPath } = resolveStateAndDb(runId, stateDirArg);
-  const tmpParentDir = path.resolve(process.env.CRUCIBLE_TMP_DIR ?? "D:\\ns26\\tmp");
+  const tmpParentDir = resolveDefaultTmpDir();
   const jsonlPath = path.join(repoDir, "runs", `${runId}.jsonl`);
   const itemCount = Number.parseInt(parseArgValue(argv, "--items") ?? parseArgValue(argv, "--max-items") ?? "3", 10);
 
@@ -329,7 +331,7 @@ async function runCalibration(argv: readonly string[]): Promise<void> {
   const streamsPerSlice = Number.parseInt(parseArgValue(argv, "--streams-per-slice") ?? "12000", 10);
   const repoDir = process.cwd();
   const { dbPath } = resolveStateAndDb(runId, stateDirArg);
-  const tmpParentDir = path.resolve(process.env.CRUCIBLE_TMP_DIR ?? "D:\\ns26\\tmp");
+  const tmpParentDir = resolveDefaultTmpDir();
   const jsonlPath = path.join(repoDir, "runs", `${runId}.jsonl`);
   const baseSha = getRepoBaseSha(repoDir);
   const { workflowHash } = buildStaticCrucibleWorkflowDefinition();
@@ -475,7 +477,7 @@ async function runCalibration(argv: readonly string[]): Promise<void> {
     const mutTmp = fs.mkdtempSync(path.join(tmpParentDir, "crucible-cal-mut-"));
     const mutResults: Array<{ siteId: string; kind: string; relPath: string; line: number; status: string; elapsedMs: number; originalText: string; replacementText: string }> = [];
     try {
-      fs.cpSync(path.join(repoDir, "dist"), path.join(mutTmp, "dist"), { recursive: true });
+      copyDistWithoutSourceMaps(path.join(repoDir, "dist"), path.join(mutTmp, "dist"));
       fs.copyFileSync(path.join(repoDir, "package.json"), path.join(mutTmp, "package.json"));
       const testDir = path.join(mutTmp, "dist", "test");
       const testJsPaths = fs

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { execFile, spawnSync } from "node:child_process";
 import { performance } from "node:perf_hooks";
@@ -24,16 +25,19 @@ import {
   canonicalHash,
   canonicalJson,
   computeIdempotencyKey,
+  resolveDefaultTmpDir,
   type CrucibleStep,
   type QueueItemRow,
   type QueueItemState,
 } from "./ledger.js";
+import { evaluateSonarPromotionGate, readSonarConfigFromEnv } from "./sonar.js";
 import {
   createOverlayTypeChecker,
   discoverMutationSites,
   type MutationSite,
 } from "./mutator.js";
 import {
+  copyDistWithoutSourceMaps,
   evaluateSingleSiteInTemp,
   listDomainTargetFiles,
   loadProjectCompilerOptions,
@@ -99,25 +103,78 @@ export function maybePauseAtCrashHook(
   Atomics.wait(sab, 0, 0, 60_000);
 }
 
+const ALLOWED_ISOLATED_ENV_EXACT = new Set([
+  "PATH",
+  "PATHEXT",
+  "SYSTEMROOT",
+  "WINDIR",
+  "COMSPEC",
+  "SYSTEMDRIVE",
+  "PROGRAMFILES",
+  "PROGRAMFILES(X86)",
+  "COMMONPROGRAMFILES",
+  "PROGRAMDATA",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "USERPROFILE",
+  "HOMEDRIVE",
+  "HOMEPATH",
+  "HOME",
+  "USER",
+  "USERNAME",
+  "COMPUTERNAME",
+  "NUMBER_OF_PROCESSORS",
+  "PROCESSOR_ARCHITECTURE",
+  "OS",
+  "SHELL",
+  "TERM",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "TZ",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "XDG_CONFIG_HOME",
+  "XDG_CACHE_HOME",
+  "XDG_DATA_HOME",
+  "XDG_STATE_HOME",
+  "NODE_OPTIONS",
+  "NODE_NO_WARNINGS",
+  "NODE_EXTRA_CA_CERTS",
+  "GIT_EXEC_PATH",
+  "GIT_TEMPLATE_DIR",
+  "GIT_CONFIG_NOSYSTEM",
+]);
+
+const ALLOWED_ISOLATED_ENV_PREFIXES = ["CRUCIBLE_", "TIRION_", "OLLAMA_", "OMEGA_LOCAL_"] as const;
+
 export function buildIsolatedEnv(extra?: Record<string, string>): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
-    NODE_NO_WARNINGS: "1",
-    TEMP: process.env.TEMP && process.env.TEMP.startsWith("D:\\ns26") ? process.env.TEMP : "D:\\ns26\\tmp",
-    TMP: process.env.TMP && process.env.TMP.startsWith("D:\\ns26") ? process.env.TMP : "D:\\ns26\\tmp",
-    TIRION_HOME: process.env.TIRION_HOME ?? "D:\\ns26\\tirion",
-    TIRION_OFFLINE: "1",
-    TIRION_DISABLE_TELEMETRY: "1",
-    TIRION_DISABLE_TRACE_UPLOADS: "1",
-    ...(extra ?? {}),
-  };
-  delete env.NODE_TEST_CONTEXT;
-  delete env.NODE_TEST_WORKER_ID;
-  for (const key of Object.keys(env)) {
-    if (key.startsWith("JANI_") || key.startsWith("PLEUM_")) {
-      delete env[key];
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined) continue;
+    const upper = key.toUpperCase();
+    if (
+      ALLOWED_ISOLATED_ENV_EXACT.has(upper) ||
+      ALLOWED_ISOLATED_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix))
+    ) {
+      env[key] = value;
     }
   }
+  const tmpDir = resolveDefaultTmpDir();
+  env.NODE_NO_WARNINGS = "1";
+  env.TEMP = tmpDir;
+  env.TMP = tmpDir;
+  env.TMPDIR = tmpDir;
+  env.TIRION_OFFLINE = "1";
+  env.TIRION_DISABLE_TELEMETRY = "1";
+  env.TIRION_DISABLE_TRACE_UPLOADS = "1";
+  if (extra) {
+    Object.assign(env, extra);
+  }
+  delete env.NODE_TEST_CONTEXT;
+  delete env.NODE_TEST_WORKER_ID;
+  delete env.NODE_V8_COVERAGE;
   return env;
 }
 
@@ -180,8 +237,8 @@ function killProcessTreeWindows(pid: number): void {
 
 export async function invokeTirionIsolated(opts: TirionInvocationOptions): Promise<TirionInvocationResult> {
   const t0 = performance.now();
-  const tirionExe = opts.tirionExe ?? process.env.TIRION_EXE ?? "D:\\ns26\\tirion-bin\\tirion.exe";
-  const instructionsFile = opts.instructionsFile ?? "D:\\ns26\\tirion\\slim-instructions.txt";
+  const tirionExe = opts.tirionExe ?? process.env.TIRION_BIN ?? process.env.TIRION_EXE ?? "tirion";
+  const instructionsFile = opts.instructionsFile ?? process.env.TIRION_INSTRUCTIONS_FILE;
   const watchdogMs = opts.watchdogMs ?? 930_000;
   const tirionTimeoutSec = opts.tirionTimeoutSec ?? 900;
   const allowTools = opts.allowTools ?? ["apply_patch"];
@@ -231,9 +288,10 @@ export async function invokeTirionIsolated(opts: TirionInvocationOptions): Promi
       "--in-process",
       "--no-subagents",
       "--no-memory-auto-save",
-      "--instructions-file",
-      instructionsFile,
     ];
+    if (instructionsFile && fs.existsSync(instructionsFile)) {
+      argv.push("--instructions-file", instructionsFile);
+    }
     for (const tName of allowTools) {
       argv.push("--allow-tool", tName);
     }
@@ -491,7 +549,7 @@ export async function classifyMutationBatchWithOmega(
   opts?: { readonly baseUrl?: string; readonly model?: string }
 ): Promise<OmegaBatchClassificationResult> {
   const t0 = performance.now();
-  const baseUrl = opts?.baseUrl ?? process.env.OMEGA_LOCAL_BASE_URL ?? "http://127.0.0.1:11434/v1";
+  const baseUrl = opts?.baseUrl ?? process.env.CRUCIBLE_OLLAMA_URL ?? process.env.OMEGA_LOCAL_BASE_URL ?? "http://127.0.0.1:11434/v1";
   const model = opts?.model ?? process.env.OMEGA_LOCAL_MODEL ?? "ns-coder";
   const dialedUrls: string[] = [];
   const externalEndpoints: string[] = [];
@@ -1374,7 +1432,7 @@ export async function executeItemThroughOmegaCrew(
     fs.mkdirSync(ctx.tmpParentDir, { recursive: true });
     const tmpWork = fs.mkdtempSync(path.join(ctx.tmpParentDir, "crucible-scout-"));
     try {
-      fs.cpSync(path.join(ctx.repoDir, "dist"), path.join(tmpWork, "dist"), { recursive: true });
+      copyDistWithoutSourceMaps(path.join(ctx.repoDir, "dist"), path.join(tmpWork, "dist"));
       fs.copyFileSync(path.join(ctx.repoDir, "package.json"), path.join(tmpWork, "package.json"));
       const baselineTests =
         ctx.mode === "judge"
@@ -1594,20 +1652,73 @@ export async function executeItemThroughOmegaCrew(
     };
   });
 
-  // ---- Stage 5: GATE ----
+  // ---- Stage 5: GATE (Fail-Closed SonarQube Cloud Gate + Base Immutability) ----
   const gateTool = makeStageTool("gate", "handover", "gate_check", async (inp) => {
     maybePauseAtCrashHook(ctx.crashHook, "mid-work", "gate", itemRow.idx);
     const headRes = spawnSync("git", ["-C", ctx.repoDir, "rev-parse", "HEAD"], { encoding: "utf8", windowsHide: true });
-    const mainMatchesBase = headRes.status === 0 && headRes.stdout.trim() === ctx.baseSha;
-    const gatePassed = Boolean(inp.verified) && mainMatchesBase;
+    const currentHeadSha = headRes.status === 0 ? headRes.stdout.trim() : "";
+    const mainMatchesBase = headRes.status === 0 && currentHeadSha === ctx.baseSha;
+    const expectedHeadSha = typeof inp.candidateHeadSha === "string" && inp.candidateHeadSha.length > 0
+      ? inp.candidateHeadSha
+      : currentHeadSha;
+    const sonarConfig = readSonarConfigFromEnv();
+    const sonarEval = await evaluateSonarPromotionGate({
+      config: sonarConfig,
+      baseSha: ctx.baseSha,
+      expectedHeadSha,
+      currentBaseSha: currentHeadSha,
+    });
+
+    if (sonarConfig !== null) {
+      const gatePassed = Boolean(inp.verified) && mainMatchesBase && sonarEval.promoted;
+      if (!gatePassed) {
+        const reasons = [
+          ...(!inp.verified ? ["Candidate did not pass independent 4-gate Verifier."] : []),
+          ...(!mainMatchesBase ? [`Base HEAD drifted (expected ${ctx.baseSha}, got ${currentHeadSha || "unknown"}).`] : []),
+          ...sonarEval.reasons,
+        ];
+        return {
+          output: {
+            ...inp,
+            qualityGate: "BLOCKED",
+            mainMatchesBase,
+            sonarStatus: sonarEval.binding.gateStatus,
+            sonarBinding: sonarEval.binding,
+            sonarPromoted: false,
+            sonarReasons: reasons,
+            halted: true,
+            haltStatus: "REJECTED",
+            haltReason: `SonarQube Cloud Gate blocked promotion: ${reasons.join("; ")}`,
+          },
+          terminalStatus: "REJECTED",
+          error: reasons.join("; "),
+        };
+      }
+      return {
+        output: {
+          ...inp,
+          qualityGate: "SONAR_OK",
+          mainMatchesBase,
+          sonarStatus: sonarEval.binding.gateStatus,
+          sonarBinding: sonarEval.binding,
+          sonarPromoted: true,
+          sonarReasons: [],
+        },
+        terminalStatus: "DONE",
+      };
+    }
+
+    const localGatePassed = Boolean(inp.verified) && mainMatchesBase;
     return {
       output: {
         ...inp,
-        qualityGate: gatePassed ? "LOCAL_VERIFIED_PENDING_SONAR" : "BLOCKED",
+        qualityGate: localGatePassed ? "LOCAL_VERIFIED_PENDING_SONAR" : "BLOCKED",
         mainMatchesBase,
-        sonarStatus: "PENDING_LOCAL",
+        sonarStatus: sonarEval.status,
+        sonarBinding: sonarEval.binding,
+        sonarPromoted: false,
       },
-      terminalStatus: gatePassed ? "DONE" : "REJECTED",
+      terminalStatus: localGatePassed ? "DONE" : "REJECTED",
     };
   });
 

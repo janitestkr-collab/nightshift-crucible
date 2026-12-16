@@ -357,7 +357,11 @@ function scanTestForTargetMocking(fileName: string, sourceText: string): string[
 }
 
 function compileTempWorkspace(tmpWork: string): { readonly ok: boolean; readonly errors: readonly string[] } {
-  const compilerOptions = loadProjectCompilerOptions(tmpWork);
+  const compilerOptions: ts.CompilerOptions = {
+    ...loadProjectCompilerOptions(tmpWork),
+    sourceMap: false,
+    inlineSourceMap: false,
+  };
   const cfgPath = path.join(tmpWork, "tsconfig.json");
   const readRes = ts.readConfigFile(cfgPath, (p) => fs.readFileSync(p, "utf8"));
   const parsed = ts.parseJsonConfigFileContent(readRes.config, ts.sys, tmpWork);
@@ -368,13 +372,57 @@ function compileTempWorkspace(tmpWork: string): { readonly ok: boolean; readonly
   return { ok: errors.length === 0, errors };
 }
 
+const ALLOWED_CHILD_ENV_EXACT = new Set([
+  "PATH",
+  "PATHEXT",
+  "SYSTEMROOT",
+  "WINDIR",
+  "COMSPEC",
+  "SYSTEMDRIVE",
+  "PROGRAMFILES",
+  "PROGRAMFILES(X86)",
+  "COMMONPROGRAMFILES",
+  "PROGRAMDATA",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "USERPROFILE",
+  "HOMEDRIVE",
+  "HOMEPATH",
+  "HOME",
+  "USER",
+  "USERNAME",
+  "COMPUTERNAME",
+  "OS",
+  "SHELL",
+  "TERM",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "TZ",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "NODE_OPTIONS",
+  "NODE_NO_WARNINGS",
+  "NODE_EXTRA_CA_CERTS",
+]);
+
 function buildCleanChildEnv(extraEnv?: Record<string, string>): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, NODE_NO_WARNINGS: "1", ...(extraEnv ?? {}) };
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined) continue;
+    const upper = key.toUpperCase();
+    if (ALLOWED_CHILD_ENV_EXACT.has(upper) || upper.startsWith("CRUCIBLE_")) {
+      env[key] = value;
+    }
+  }
+  env.NODE_NO_WARNINGS = "1";
+  if (extraEnv) {
+    Object.assign(env, extraEnv);
+  }
   delete env.NODE_TEST_CONTEXT;
   delete env.NODE_TEST_WORKER_ID;
-  for (const key of Object.keys(env)) {
-    if (key.startsWith("JANI_") || key.startsWith("PLEUM_")) delete env[key];
-  }
+  delete env.NODE_V8_COVERAGE;
   return env;
 }
 
@@ -519,7 +567,7 @@ export function verifyCandidate(
   gates.SCOPE = { passed: scopeReasons.length === 0, reasons: scopeReasons, metrics: { totalDiffLines, maxDiffLines } };
   if (!gates.SCOPE.passed) return finish(false, "SCOPE", scopeReasons);
 
-  // Materialize isolated temp candidate workspace under D:\ns26\tmp
+  // Materialize isolated temp candidate workspace under tmpParentDir
   fs.mkdirSync(tmpParentDir, { recursive: true });
   const tmpWork = fs.mkdtempSync(path.join(tmpParentDir, "crucible-verify-"));
 
@@ -528,10 +576,10 @@ export function verifyCandidate(
     fs.cpSync(path.join(baseDir, "test"), path.join(tmpWork, "test"), { recursive: true });
     fs.copyFileSync(path.join(baseDir, "package.json"), path.join(tmpWork, "package.json"));
     fs.copyFileSync(path.join(baseDir, "tsconfig.json"), path.join(tmpWork, "tsconfig.json"));
-    // Junction node_modules read-only so TS @types/node resolves cleanly in temp
+    // Link node_modules read-only so TS @types/node resolves cleanly in temp
     const nmLink = path.join(tmpWork, "node_modules");
     if (!fs.existsSync(nmLink)) {
-      fs.symlinkSync(path.join(baseDir, "node_modules"), nmLink, "junction");
+      fs.symlinkSync(path.join(baseDir, "node_modules"), nmLink, process.platform === "win32" ? "junction" : "dir");
     }
 
     for (const ch of changes) {
@@ -759,7 +807,10 @@ export function verifyCandidate(
             const tmpJsPath = path.join(tmpWork, "dist", jsRel);
             const baseJsPath = path.join(baseDir, "dist", jsRel);
             backups.push({ jsPath: tmpJsPath, patchedJs: fs.readFileSync(tmpJsPath, "utf8") });
-            fs.copyFileSync(baseJsPath, tmpJsPath);
+            const baseJsWithoutMap = fs
+              .readFileSync(baseJsPath, "utf8")
+              .replace(/\r?\n?\/\/# sourceMappingURL=.*$/m, "");
+            fs.writeFileSync(tmpJsPath, baseJsWithoutMap, "utf8");
           }
 
           const unpatchedRun = runNodeTestTap(tmpWork, [regJs], timeoutMs);

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
@@ -240,8 +241,14 @@ export function isProcessAlive(pid: number): boolean {
   }
 }
 
-export function resolveDefaultStateDir(): string {
-  return path.resolve(process.env.CRUCIBLE_STATE_DIR ?? "D:\\ns26\\state");
+export function resolveDefaultStateDir(baseDir: string = process.cwd()): string {
+  return process.env.CRUCIBLE_STATE_DIR
+    ? path.resolve(process.env.CRUCIBLE_STATE_DIR)
+    : path.resolve(baseDir, ".crucible-state");
+}
+
+export function resolveDefaultTmpDir(): string {
+  return path.resolve(process.env.CRUCIBLE_TMP_DIR ?? os.tmpdir());
 }
 
 export function resolveDefaultDbPath(runId?: string): string {
