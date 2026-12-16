@@ -149,8 +149,9 @@ export function evaluateSingleSiteInTemp(
       return { siteId: site.siteId, kind: site.kind, relPath: site.relPath, line: site.line, status: "survived", elapsedMs };
     }
     const combined = `${run.stdout ?? ""}\n${run.stderr ?? ""}`;
-    const hasFailedTests = /fail\s+[1-9]\d*/i.test(combined) || /not ok\s+\d+/i.test(combined) || /AssertionError/i.test(combined);
-    if (hasFailedTests) {
+    const isLoadCrash = /ERR_MODULE_NOT_FOUND|SyntaxError:/i.test(combined);
+    const hasAssertionKill = /AssertionError|ERR_ASSERTION/i.test(combined) || (!isLoadCrash && /fail\s+[1-9]\d*/i.test(combined));
+    if (!isLoadCrash && hasAssertionKill) {
       return { siteId: site.siteId, kind: site.kind, relPath: site.relPath, line: site.line, status: "killed", elapsedMs };
     }
     return {
@@ -190,10 +191,24 @@ export function runMutationCohort(
         ? options.testFiles.map((f) => path.join(tmpWork, "dist", f.replace(/\.ts$/, ".js")))
         : fs
             .readdirSync(testDir)
-            .filter((name) => name.endsWith(".test.js") && name !== "crucible-verifier.test.js")
+            .filter((name) => name.endsWith(".test.js") && !name.startsWith("crucible-"))
             .sort()
             .map((name) => path.join(testDir, name))
     );
+
+    // Preflight: verify clean baseline passes in temp workspace so load errors can never masquerade as kills
+    const preflightEnv: NodeJS.ProcessEnv = { ...process.env, NODE_NO_WARNINGS: "1" };
+    delete preflightEnv.NODE_TEST_CONTEXT;
+    delete preflightEnv.NODE_TEST_WORKER_ID;
+    const preflight = spawnSync(process.execPath, ["--test", ...testJsPaths], {
+      cwd: tmpWork,
+      encoding: "utf8",
+      timeout: timeoutMs,
+      env: preflightEnv,
+    });
+    if (preflight.status !== 0) {
+      throw new Error(`Clean baseline preflight failed in temp workspace: ${(preflight.stderr || preflight.stdout).slice(0, 300)}`);
+    }
 
     const results: MutationRunResult[] = [];
     for (const site of sites) {
