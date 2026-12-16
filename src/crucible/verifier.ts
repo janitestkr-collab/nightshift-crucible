@@ -409,7 +409,7 @@ function runNodeTestTap(
 function listDefaultBaselineTests(rootDir: string): string[] {
   return fs
     .readdirSync(path.join(rootDir, "test"))
-    .filter((name) => name.endsWith(".test.ts") && name !== "crucible-verifier.test.ts")
+    .filter((name) => name.endsWith(".test.ts") && !name.startsWith("crucible-"))
     .sort()
     .map((name) => `test/${name}`);
 }

@@ -9,7 +9,12 @@
     "test": "tsc && node --test dist/test/*.test.js",
     "test:property": "tsc && node --test dist/test/property.test.js",
     "cli": "tsc && node dist/src/cli/main.js",
-    "probe": "tsc && node dist/src/probe.js"
+    "probe": "tsc && node dist/src/probe.js",
+    "judge": "tsc && node dist/src/crucible/runner.js judge",
+    "shift": "tsc && node dist/src/crucible/runner.js shift",
+    "audit": "tsc && node dist/src/crucible/runner.js audit",
+    "report": "tsc && node dist/src/crucible/runner.js report",
+    "calibrate": "tsc && node dist/src/crucible/runner.js calibrate"
   },
   "dependencies": {
     "@future-agi/omega-core": "1.4.2",
