@@ -1,0 +1,255 @@
+import fs from "node:fs";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { performance } from "node:perf_hooks";
+import { fileURLToPath } from "node:url";
+import ts from "typescript";
+import {
+  applyMutationOverlay,
+  createOverlayTypeChecker,
+  discoverMutationSites,
+  summarizeCohort,
+  type CohortSummary,
+  type MutationKind,
+  type MutationRunResult,
+  type MutationSite,
+} from "./mutator.js";
+
+export interface RunnerOptions {
+  readonly rootDir: string;
+  readonly tmpParentDir: string;
+  readonly timeoutMs?: number;
+  readonly testFiles?: readonly string[];
+}
+
+export function loadProjectCompilerOptions(rootDir: string): ts.CompilerOptions {
+  const cfgPath = path.join(rootDir, "tsconfig.json");
+  const readRes = ts.readConfigFile(cfgPath, (p) => fs.readFileSync(p, "utf8"));
+  if (readRes.error !== undefined) {
+    throw new Error(`Failed to read tsconfig.json: ${ts.flattenDiagnosticMessageText(readRes.error.messageText, "\n")}`);
+  }
+  const parsed = ts.parseJsonConfigFileContent(readRes.config, ts.sys, rootDir);
+  return parsed.options;
+}
+
+export function listDomainTargetFiles(rootDir: string): string[] {
+  const files: string[] = [];
+  const walk = (dir: string): void => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.name.endsWith(".ts") && entry.name !== "index.ts") {
+        files.push(path.relative(rootDir, full).replaceAll("\\", "/"));
+      }
+    }
+  };
+  walk(path.join(rootDir, "src", "domain"));
+  walk(path.join(rootDir, "src", "cli"));
+  return files.sort();
+}
+
+export function selectStratifiedSample(sites: readonly MutationSite[], sampleSize: number): MutationSite[] {
+  const kinds: MutationKind[] = ["M1", "M2", "M3", "M4", "M5"];
+  const buckets = new Map<MutationKind, MutationSite[]>(kinds.map((k) => [k, []]));
+  for (const s of sites) {
+    buckets.get(s.kind)?.push(s);
+  }
+  const picked: MutationSite[] = [];
+  const pickedIds = new Set<string>();
+  const targetTotal = Math.min(sampleSize, sites.length);
+
+  for (const k of kinds) {
+    const list = buckets.get(k) ?? [];
+    if (list.length === 0) continue;
+    const quota = Math.max(1, Math.round((list.length / sites.length) * targetTotal));
+    const step = Math.max(1, Math.floor(list.length / quota));
+    for (let i = 0; i < list.length && picked.length < targetTotal; i += step) {
+      if (picked.filter((p) => p.kind === k).length >= quota) break;
+      const item = list[i];
+      if (!pickedIds.has(item.siteId)) {
+        pickedIds.add(item.siteId);
+        picked.push(item);
+      }
+    }
+  }
+
+  for (const s of sites) {
+    if (picked.length >= targetTotal) break;
+    if (!pickedIds.has(s.siteId)) {
+      pickedIds.add(s.siteId);
+      picked.push(s);
+    }
+  }
+
+  return picked.slice(0, targetTotal);
+}
+
+function transpileSingleModuleToJs(mutatedTs: string, fileName: string, options: ts.CompilerOptions): string {
+  const res = ts.transpileModule(mutatedTs, {
+    fileName,
+    compilerOptions: {
+      ...options,
+      sourceMap: false,
+      declaration: false,
+      inlineSourceMap: false,
+    },
+  });
+  return res.outputText;
+}
+
+export function evaluateSingleSiteInTemp(
+  site: MutationSite,
+  checkOverlay: (filePath: string, mutatedSource: string) => readonly ts.Diagnostic[],
+  compilerOptions: ts.CompilerOptions,
+  tmpWorkspaceDir: string,
+  testJsPaths: readonly string[],
+  timeoutMs: number
+): MutationRunResult {
+  const t0 = performance.now();
+  const originalTs = fs.readFileSync(site.filePath, "utf8");
+  const mutatedTs = applyMutationOverlay(originalTs, site);
+
+  const diags = checkOverlay(site.filePath, mutatedTs);
+  if (diags.length > 0) {
+    return {
+      siteId: site.siteId,
+      kind: site.kind,
+      relPath: site.relPath,
+      line: site.line,
+      status: "typeError",
+      elapsedMs: Math.round(performance.now() - t0),
+      detail: ts.flattenDiagnosticMessageText(diags[0].messageText, " "),
+    };
+  }
+
+  const relJs = site.relPath.replace(/\.ts$/, ".js");
+  const targetJsPath = path.join(tmpWorkspaceDir, "dist", relJs);
+  const originalJs = fs.readFileSync(targetJsPath, "utf8");
+  const mutatedJs = transpileSingleModuleToJs(mutatedTs, site.filePath, compilerOptions);
+
+  try {
+    fs.writeFileSync(targetJsPath, mutatedJs, "utf8");
+    const run = spawnSync(process.execPath, ["--test", ...testJsPaths], {
+      cwd: tmpWorkspaceDir,
+      encoding: "utf8",
+      timeout: timeoutMs,
+      env: { ...process.env, NODE_NO_WARNINGS: "1" },
+    });
+    const elapsedMs = Math.round(performance.now() - t0);
+
+    if (run.error !== undefined && (run.error as NodeJS.ErrnoException).code === "ETIMEDOUT") {
+      return { siteId: site.siteId, kind: site.kind, relPath: site.relPath, line: site.line, status: "timeout", elapsedMs };
+    }
+    if (run.status === 0) {
+      return { siteId: site.siteId, kind: site.kind, relPath: site.relPath, line: site.line, status: "survived", elapsedMs };
+    }
+    const combined = `${run.stdout ?? ""}\n${run.stderr ?? ""}`;
+    const hasFailedTests = /fail\s+[1-9]\d*/i.test(combined) || /not ok\s+\d+/i.test(combined) || /AssertionError/i.test(combined);
+    if (hasFailedTests) {
+      return { siteId: site.siteId, kind: site.kind, relPath: site.relPath, line: site.line, status: "killed", elapsedMs };
+    }
+    return {
+      siteId: site.siteId,
+      kind: site.kind,
+      relPath: site.relPath,
+      line: site.line,
+      status: "runtimeError",
+      elapsedMs,
+      detail: combined.slice(0, 200),
+    };
+  } finally {
+    fs.writeFileSync(targetJsPath, originalJs, "utf8");
+  }
+}
+
+export function runMutationCohort(
+  sites: readonly MutationSite[],
+  options: RunnerOptions
+): { readonly results: readonly MutationRunResult[]; readonly summary: CohortSummary } {
+  const compilerOptions = loadProjectCompilerOptions(options.rootDir);
+  const allTargets = listDomainTargetFiles(options.rootDir).map((f) => path.resolve(options.rootDir, f));
+  const baseProgram = ts.createProgram(allTargets, compilerOptions);
+  const checkOverlay = createOverlayTypeChecker(baseProgram, compilerOptions);
+  const timeoutMs = options.timeoutMs ?? 15_000;
+
+  fs.mkdirSync(options.tmpParentDir, { recursive: true });
+  const tmpWork = fs.mkdtempSync(path.join(options.tmpParentDir, "crucible-mut-"));
+
+  try {
+    fs.cpSync(path.join(options.rootDir, "dist"), path.join(tmpWork, "dist"), { recursive: true });
+    fs.copyFileSync(path.join(options.rootDir, "package.json"), path.join(tmpWork, "package.json"));
+
+    const testDir = path.join(tmpWork, "dist", "test");
+    const testJsPaths = (
+      options.testFiles
+        ? options.testFiles.map((f) => path.join(tmpWork, "dist", f.replace(/\.ts$/, ".js")))
+        : fs
+            .readdirSync(testDir)
+            .filter((name) => name.endsWith(".test.js") && name !== "crucible-verifier.test.js")
+            .sort()
+            .map((name) => path.join(testDir, name))
+    );
+
+    const results: MutationRunResult[] = [];
+    for (const site of sites) {
+      results.push(evaluateSingleSiteInTemp(site, checkOverlay, compilerOptions, tmpWork, testJsPaths, timeoutMs));
+    }
+    return { results, summary: summarizeCohort(results) };
+  } finally {
+    fs.rmSync(tmpWork, { recursive: true, force: true });
+  }
+}
+
+const isDirectEntry =
+  process.argv[1] !== undefined &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isDirectEntry) {
+  const rootDir = process.cwd();
+  const sampleArgIdx = process.argv.indexOf("--sample");
+  const sampleSize = sampleArgIdx !== -1 && process.argv[sampleArgIdx + 1]
+    ? Number.parseInt(process.argv[sampleArgIdx + 1], 10)
+    : 30;
+  const discoverOnly = process.argv.includes("--discover-only");
+
+  const compilerOptions = loadProjectCompilerOptions(rootDir);
+  const targetFiles = listDomainTargetFiles(rootDir);
+  const discovered = discoverMutationSites(rootDir, targetFiles, compilerOptions, true);
+
+  const byKind: Record<MutationKind, number> = { M1: 0, M2: 0, M3: 0, M4: 0, M5: 0 };
+  for (const s of discovered.sites) byKind[s.kind] += 1;
+
+  if (discoverOnly) {
+    console.log(JSON.stringify({
+      totalValidSites: discovered.sites.length,
+      byKind,
+      skippedTypeErrors: discovered.skippedTypeErrors,
+      deduplicated: discovered.deduplicated,
+    }, null, 2));
+    process.exit(0);
+  }
+
+  const sample = selectStratifiedSample(discovered.sites, sampleSize);
+  const cohort = runMutationCohort(sample, {
+    rootDir,
+    tmpParentDir: path.resolve("D:\\ns26\\tmp"),
+    timeoutMs: 15_000,
+  });
+
+  const survivedSites = cohort.results
+    .filter((r) => r.status === "survived")
+    .map((r) => {
+      const s = sample.find((item) => item.siteId === r.siteId);
+      return { siteId: r.siteId, kind: r.kind, relPath: r.relPath, line: r.line, orig: s?.originalText, repl: s?.replacementText };
+    });
+
+  console.log(JSON.stringify({
+    totalValidSites: discovered.sites.length,
+    byKind,
+    skippedTypeErrors: discovered.skippedTypeErrors,
+    deduplicated: discovered.deduplicated,
+    sampleSize: sample.length,
+    summary: cohort.summary,
+    survivedSites,
+  }, null, 2));
+}
