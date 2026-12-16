@@ -46,6 +46,9 @@ export function summarizeReason(allocated: number, shortage: number, eligibleCou
   if (eligibleCount === 0) {
     return "PAST_CUTOFF";
   }
+  if (allocated > 0) {
+    return "PARTIAL_STOCK";
+  }
   return "INSUFFICIENT_STOCK";
 }
 
