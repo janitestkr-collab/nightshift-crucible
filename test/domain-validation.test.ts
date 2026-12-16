@@ -20,6 +20,8 @@ test("validation: integer and UTC minute boundary helpers", () => {
   assert.equal(isValidUtcMinute(0), true);
   assert.equal(isValidUtcMinute(-1), false);
   assert.equal(isValidUtcMinute(1000.2), false);
+assert.equal(isValidUtcMinute(525_960_000), true);
+assert.equal(isValidUtcMinute(525_960_001), false);
 });
 
 test("validation: empty warehouse list fails", () => {
