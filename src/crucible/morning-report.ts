@@ -823,6 +823,7 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
       border: 1px solid var(--hairline);
       border-radius: 10px;
       min-width: 0;
+      overflow: hidden;
     }
 
     .panel--autopsy {
@@ -865,7 +866,7 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
     .queue-row,
     .oracle-row {
       display: flex;
-      align-items: center;
+      align-items: flex-start;
       justify-content: space-between;
       gap: 16px;
       padding: 16px 0;
@@ -881,6 +882,7 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
     .oracle-row__main {
       min-width: 0;
       flex: 1 1 auto;
+      max-width: 100%;
     }
 
     .branch-name {
@@ -907,6 +909,8 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
 
     .row-details {
       margin-top: 6px;
+      width: 100%;
+      max-width: 100%;
     }
 
     .row-details summary {
@@ -1291,8 +1295,13 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
       .queue-row,
       .oracle-row {
         flex-direction: column;
-        align-items: flex-start;
+        align-items: stretch;
         gap: 10px;
+      }
+
+      .queue-row__main,
+      .oracle-row__main {
+        width: 100%;
       }
 
       .queue-row__actions {
