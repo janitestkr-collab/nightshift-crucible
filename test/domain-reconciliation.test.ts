@@ -17,6 +17,12 @@ test("reconciliation: balanced warehouse passes conservation and non-negativity"
   const bal = buildWarehouseBalance(wh);
   assert.equal(bal.delta, 0);
   assert.equal(isWarehouseBalanced(bal), true);
+wh.quarantined = 0;
+wh.available = 5;
+assert.equal(isWarehouseBalanced(buildWarehouseBalance(wh)), true);
+wh.quarantined = -1;
+wh.available = 6;
+assert.equal(isWarehouseBalanced(buildWarehouseBalance(wh)), false);
 });
 
 test("reconciliation: detects conservation mismatch delta", () => {
