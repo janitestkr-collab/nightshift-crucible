@@ -46,7 +46,22 @@ export interface CohortSummary {
   readonly p95Ms: number;
 }
 
-const MUTATING_METHODS = new Set(["push", "pop", "shift", "unshift", "splice", "set", "delete", "clear", "sort", "reverse"]);
+const INTEGER_MATH_METHODS = new Set(["floor", "ceil", "round", "trunc", "imul", "clz32", "sign"]);
+const PRESERVING_MATH_METHODS = new Set(["abs", "min", "max"]);
+const FLOAT_CONSTANTS = new Set([
+  "Math.PI",
+  "Math.E",
+  "Math.LN2",
+  "Math.LN10",
+  "Math.LOG2E",
+  "Math.LOG10E",
+  "Math.SQRT1_2",
+  "Math.SQRT2",
+  "Number.EPSILON",
+  "Number.NaN",
+  "Number.POSITIVE_INFINITY",
+  "Number.NEGATIVE_INFINITY",
+]);
 const M1_MAP = new Map<ts.SyntaxKind, [string, string]>([
   [ts.SyntaxKind.LessThanToken, ["<", "<="]], [ts.SyntaxKind.LessThanEqualsToken, ["<=", "<"]],
   [ts.SyntaxKind.GreaterThanToken, [">", ">="]], [ts.SyntaxKind.GreaterThanEqualsToken, [">=", ">"]],
@@ -89,9 +104,14 @@ function hasSideEffect(node: ts.Node): boolean {
     if (found) return;
     if (
       (ts.isPrefixUnaryExpression(n) && (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken))
-      || ts.isPostfixUnaryExpression(n) || ts.isDeleteExpression(n) || ts.isAwaitExpression(n) || ts.isYieldExpression(n)
+      || ts.isPostfixUnaryExpression(n)
+      || ts.isDeleteExpression(n)
+      || ts.isAwaitExpression(n)
+      || ts.isYieldExpression(n)
+      || ts.isCallExpression(n)
+      || ts.isNewExpression(n)
+      || ts.isTaggedTemplateExpression(n)
       || (ts.isBinaryExpression(n) && n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && n.operatorToken.kind <= ts.SyntaxKind.LastAssignment)
-      || (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && MUTATING_METHODS.has(n.expression.name.text))
     ) {
       found = true;
       return;
@@ -100,6 +120,99 @@ function hasSideEffect(node: ts.Node): boolean {
   };
   walk(node);
   return found;
+}
+
+function hasNonIntegerFloatType(type: ts.Type): boolean {
+  if (type.isNumberLiteral()) {
+    return !Number.isInteger(type.value);
+  }
+  if (type.isUnion()) {
+    return type.types.some((t) => t.isNumberLiteral() && !Number.isInteger(t.value));
+  }
+  return false;
+}
+
+function hasNonIntegerFloatExpr(checker: ts.TypeChecker, node: ts.Expression, seenDecls = new Set<ts.Node>()): boolean {
+  if (hasNonIntegerFloatType(checker.getTypeAtLocation(node))) {
+    return true;
+  }
+  let found = false;
+  const walk = (n: ts.Node): void => {
+    if (found) return;
+    if (ts.isParenthesizedExpression(n) || ts.isAsExpression(n) || ts.isNonNullExpression(n) || ts.isSatisfiesExpression(n)) {
+      walk(n.expression);
+      return;
+    }
+    if (ts.isNumericLiteral(n)) {
+      const val = Number(n.text);
+      if (!Number.isInteger(val) || n.text.includes(".")) {
+        found = true;
+      }
+      return;
+    }
+    if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.SlashToken) {
+      found = true;
+      return;
+    }
+    if (ts.isPropertyAccessExpression(n)) {
+      const fullName = `${n.expression.getText()}.${n.name.text}`;
+      if (FLOAT_CONSTANTS.has(fullName)) {
+        found = true;
+        return;
+      }
+    }
+    if (ts.isCallExpression(n)) {
+      if (ts.isIdentifier(n.expression)) {
+        if (n.expression.text === "parseInt") {
+          return;
+        }
+        if (n.expression.text === "parseFloat" || n.expression.text === "Number") {
+          found = true;
+          return;
+        }
+      }
+      if (ts.isPropertyAccessExpression(n.expression) && ts.isIdentifier(n.expression.expression)) {
+        const objName = n.expression.expression.text;
+        const propName = n.expression.name.text;
+        if (objName === "Math") {
+          if (INTEGER_MATH_METHODS.has(propName)) {
+            return;
+          }
+          if (PRESERVING_MATH_METHODS.has(propName)) {
+            for (const arg of n.arguments) walk(arg);
+            return;
+          }
+          found = true;
+          return;
+        }
+        if (objName === "Number" && propName === "parseInt") {
+          return;
+        }
+        if (objName === "Number" && propName === "parseFloat") {
+          found = true;
+          return;
+        }
+      }
+    }
+    if (ts.isIdentifier(n)) {
+      const sym = checker.getSymbolAtLocation(n);
+      const decl = sym?.valueDeclaration;
+      if (decl && ts.isVariableDeclaration(decl) && decl.initializer !== undefined && !seenDecls.has(decl)) {
+        seenDecls.add(decl);
+        if (hasNonIntegerFloatExpr(checker, decl.initializer, seenDecls)) {
+          found = true;
+          return;
+        }
+      }
+    }
+    ts.forEachChild(n, walk);
+  };
+  walk(node);
+  return found;
+}
+
+function isIntegerArithmeticOperand(checker: ts.TypeChecker, node: ts.Expression): boolean {
+  return isStrictNumber(checker, node) && !hasNonIntegerFloatExpr(checker, node);
 }
 
 function isInsideAsyncFunction(node: ts.Node): boolean {
@@ -197,7 +310,12 @@ export function discoverMutationSites(
           tryRegister(sf, "M2", node.operatorToken.getStart(sf), node.operatorToken.getEnd(), m2[0], m2[1]);
         }
         const m4 = M4_MAP.get(opKind);
-        if (m4 !== undefined && !isInsideForHeader(node) && isStrictNumber(checker, node.left) && isStrictNumber(checker, node.right)) {
+        if (
+          m4 !== undefined &&
+          !isInsideForHeader(node) &&
+          isIntegerArithmeticOperand(checker, node.left) &&
+          isIntegerArithmeticOperand(checker, node.right)
+        ) {
           tryRegister(sf, "M4", node.operatorToken.getStart(sf), node.operatorToken.getEnd(), m4[0], m4[1]);
         }
       } else if (ts.isIfStatement(node) && ts.isBinaryExpression(node.expression)) {

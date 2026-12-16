@@ -35,11 +35,30 @@ jobs:
       - name: Verify LCOV artifact exists
         run: test -s coverage/lcov.info
 
+      - name: Validate SonarQube Cloud configuration (fail-closed)
+        shell: bash
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_PROJECT_KEY: ${{ vars.SONAR_PROJECT_KEY }}
+          SONAR_ORGANIZATION: ${{ vars.SONAR_ORGANIZATION }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          missing=()
+          if [ -z "$SONAR_TOKEN" ]; then missing+=("SONAR_TOKEN"); fi
+          if [ -z "$SONAR_PROJECT_KEY" ]; then missing+=("SONAR_PROJECT_KEY"); fi
+          if [ -z "$SONAR_ORGANIZATION" ]; then missing+=("SONAR_ORGANIZATION"); fi
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing required SonarQube Cloud configuration on ${GITHUB_REF_NAME} (${GITHUB_EVENT_NAME}): ${missing[*]}"
+            exit 1
+          fi
+
       - name: SonarQube Cloud Scan (default Quality Gate)
-        if: ${{ secrets.SONAR_TOKEN != '' && vars.SONAR_PROJECT_KEY != '' && vars.SONAR_ORGANIZATION != '' }}
         uses: SonarSource/sonarqube-scan-action@v5
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_PROJECT_KEY: ${{ vars.SONAR_PROJECT_KEY }}
+          SONAR_ORGANIZATION: ${{ vars.SONAR_ORGANIZATION }}
         with:
           args: >
             -Dsonar.projectKey=${{ vars.SONAR_PROJECT_KEY }}

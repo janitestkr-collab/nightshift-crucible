@@ -6,10 +6,12 @@ import ts from "typescript";
 import {
   applyMutationOverlay,
   createOverlayTypeChecker,
+  discoverMutationSites,
   type MutationSite,
 } from "./mutator.js";
 import {
   evaluateSingleSiteInTemp,
+  listDomainTargetFiles,
   loadProjectCompilerOptions,
 } from "./mutator-runner.js";
 
@@ -34,6 +36,7 @@ export interface VerificationPlan {
   readonly propertyTestFile?: string;
   readonly unseenSeeds?: readonly [string, string];
   readonly baselineKilledSites?: readonly MutationSite[];
+  readonly priorKilledSiteIds?: readonly string[];
   readonly expectedAssertionPattern?: RegExp;
   readonly timeoutMs?: number;
 }
@@ -454,7 +457,7 @@ function runNodeTestTap(
   return { exitCode: run.status ?? 1, testIds, failedCount, skippedCount, output };
 }
 
-function listDefaultBaselineTests(rootDir: string): string[] {
+export function listDefaultBaselineTests(rootDir: string): string[] {
   return fs
     .readdirSync(path.join(rootDir, "test"))
     .filter((name) => name.endsWith(".test.ts") && !name.startsWith("crucible-"))
@@ -705,12 +708,34 @@ export function verifyCandidate(
         }
       }
 
-      if (plan.baselineKilledSites !== undefined && plan.baselineKilledSites.length > 0) {
+      // Verify zero kill regressions across explicit baselineKilledSites and/or priorKilledSiteIds
+      const sitesToReverify = new Map<string, MutationSite>();
+      for (const s of plan.baselineKilledSites ?? []) {
+        sitesToReverify.set(s.siteId, s);
+      }
+      if (plan.priorKilledSiteIds !== undefined && plan.priorKilledSiteIds.length > 0) {
+        const missingIds = plan.priorKilledSiteIds.filter((id) => !sitesToReverify.has(id));
+        if (missingIds.length > 0) {
+          const cOptsDiscover = loadProjectCompilerOptions(tmpWork);
+          const discovered = discoverMutationSites(tmpWork, listDomainTargetFiles(tmpWork), cOptsDiscover, false);
+          const byId = new Map(discovered.sites.map((s) => [s.siteId, s]));
+          for (const id of missingIds) {
+            const matched = byId.get(id);
+            if (matched) {
+              sitesToReverify.set(id, matched);
+            } else {
+              integrityReasons.push(`Prior killed site ID ${id} could not be resolved in candidate workspace.`);
+            }
+          }
+        }
+      }
+
+      if (sitesToReverify.size > 0) {
         const cOpts = loadProjectCompilerOptions(tmpWork);
-        const targetPaths = plan.baselineKilledSites.map((s) => path.join(tmpWork, s.relPath));
+        const targetPaths = Array.from(new Set(Array.from(sitesToReverify.values()).map((s) => path.join(tmpWork, s.relPath))));
         const prog = ts.createProgram(targetPaths, cOpts);
         const checker = createOverlayTypeChecker(prog, cOpts);
-        for (const site of plan.baselineKilledSites) {
+        for (const site of sitesToReverify.values()) {
           const candSite: MutationSite = { ...site, filePath: path.join(tmpWork, site.relPath) };
           const res = evaluateSingleSiteInTemp(candSite, checker, cOpts, tmpWork, allCandJs, timeoutMs);
           if (res.status !== "killed") {
@@ -720,7 +745,15 @@ export function verifyCandidate(
       }
     }
 
-    gates.FIX_INTEGRITY = { passed: integrityReasons.length === 0, reasons: integrityReasons };
+    gates.FIX_INTEGRITY = {
+      passed: integrityReasons.length === 0,
+      reasons: integrityReasons,
+      metrics: {
+        baselineTestCount: baselineTests.length,
+        priorKilledCheckedCount:
+          (plan.baselineKilledSites?.length ?? 0) + (plan.priorKilledSiteIds?.length ?? 0),
+      },
+    };
     if (!gates.FIX_INTEGRITY.passed) return finish(false, "FIX_INTEGRITY", integrityReasons);
 
     // ==================== GATE 4: KILL PROOF ====================

@@ -34,6 +34,14 @@ function cleanupRunArtifacts(runId: string): void {
       // best effort cleanup
     }
   }
+  const runSeg = runId.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 12);
+  const brRes = spawnSync("git", ["-C", ROOT_DIR, "branch", "--list", `crucible/cand-${runSeg}-*`, "--format=%(refname:short)"], {
+    encoding: "utf8",
+    windowsHide: true,
+  });
+  for (const branchName of (brRes.stdout ?? "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) {
+    spawnSync("git", ["-C", ROOT_DIR, "branch", "-D", branchName], { windowsHide: true });
+  }
 }
 
 function killPidHard(pid: number): void {
@@ -97,7 +105,7 @@ function spawnUntilHookReady(
         if (child.pid) killPidHard(child.pid);
         reject(new Error(`Timed out waiting for HOOK_READY:${hook}. stdout=${stdoutBuf} stderr=${stderrBuf}`));
       }
-    }, 45_000);
+    }, 90_000);
 
     child.stdout?.on("data", (chunk: Buffer) => {
       stdoutBuf += chunk.toString("utf8");
@@ -120,7 +128,7 @@ function runRunnerSync(args: readonly string[]): { readonly status: number; read
     cwd: ROOT_DIR,
     env: buildIsolatedEnv(),
     encoding: "utf8",
-    timeout: 60_000,
+    timeout: 120_000,
     windowsHide: true,
   });
   return {
@@ -183,6 +191,7 @@ for (const hook of HOOKS) {
         assert.equal(audit.checks.activeItems, 0);
         assert.equal(audit.checks.mainUnchanged, true);
         assert.equal(audit.checks.jsonlMatchesDb, true);
+        assert.equal(audit.checks.jsonlNoLocalPaths, true);
 
         // Verify hook-specific recovery semantics on item 0 verify step
         const events = readJsonlEvents(runId);

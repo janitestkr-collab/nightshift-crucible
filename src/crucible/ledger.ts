@@ -148,6 +148,7 @@ export interface AuditReport {
     readonly accountingMatches: boolean;
     readonly mainUnchanged: boolean;
     readonly jsonlMatchesDb: boolean;
+    readonly jsonlNoLocalPaths: boolean;
   };
   readonly failures: readonly string[];
 }
@@ -1258,6 +1259,7 @@ export class CrucibleLedger {
           accountingMatches: false,
           mainUnchanged: false,
           jsonlMatchesDb: false,
+          jsonlNoLocalPaths: false,
         },
         failures: [`Run ${runId} not found in ledger ${this.dbPath}`],
       };
@@ -1301,7 +1303,9 @@ export class CrucibleLedger {
 
       if (cp.status === "DONE" || cp.status === "REJECTED" || cp.status === "QUARANTINED") {
         doneCountByKey.set(cp.key, (doneCountByKey.get(cp.key) ?? 0) + 1);
-        if (cp.outputHash !== null) {
+        if (cp.outputHash === null || cp.outputHash.length === 0) {
+          resultHashInvariant = false;
+        } else {
           const prevOut = doneHashByKey.get(cp.key);
           if (prevOut !== undefined && prevOut !== cp.outputHash) {
             resultHashInvariant = false;
@@ -1317,13 +1321,49 @@ export class CrucibleLedger {
       failures.push("Checkpoint hash chain validation failed.");
     }
 
-    // Compare step_results and effect_receipts hashes
+    // Verify every terminal checkpoint has a non-null step_results row whose recomputed canonical SHA-256 equals checkpoint.outputHash.
     const stepRows = this.db
-      .prepare("SELECT key, status, output_hash FROM step_results WHERE run_id = ?")
-      .all(runId) as Array<{ key: string; status: string; output_hash: string | null }>;
+      .prepare("SELECT key, status, output_json, output_hash FROM step_results WHERE run_id = ?")
+      .all(runId) as Array<{ key: string; status: string; output_json: string | null; output_hash: string | null }>;
+    const stepRowByKey = new Map<string, { status: string; output_json: string | null; output_hash: string | null }>();
     for (const sr of stepRows) {
+      stepRowByKey.set(sr.key, sr);
+      if (sr.status === "DONE" || sr.status === "REJECTED" || sr.status === "QUARANTINED") {
+        if (sr.output_json === null || sr.output_hash === null) {
+          resultHashInvariant = false;
+        } else {
+          try {
+            const parsed = JSON.parse(sr.output_json) as unknown;
+            if (canonicalHash(parsed) !== sr.output_hash) {
+              resultHashInvariant = false;
+            }
+          } catch {
+            resultHashInvariant = false;
+          }
+        }
+      }
       const cpHash = doneHashByKey.get(sr.key);
       if (cpHash !== undefined && sr.output_hash !== cpHash) {
+        resultHashInvariant = false;
+      }
+    }
+
+    for (const [key, cpHash] of doneHashByKey.entries()) {
+      const sr = stepRowByKey.get(key);
+      if (!sr || sr.output_json === null || sr.output_hash === null) {
+        resultHashInvariant = false;
+        continue;
+      }
+      if (sr.output_hash !== cpHash) {
+        resultHashInvariant = false;
+        continue;
+      }
+      try {
+        const parsed = JSON.parse(sr.output_json) as unknown;
+        if (canonicalHash(parsed) !== cpHash) {
+          resultHashInvariant = false;
+        }
+      } catch {
         resultHashInvariant = false;
       }
     }
@@ -1339,8 +1379,15 @@ export class CrucibleLedger {
         resultHashInvariant = false;
       }
     }
+    for (const key of doneHashByKey.keys()) {
+      if (!effectsPerKey.has(key)) {
+        resultHashInvariant = false;
+      }
+    }
     if (!resultHashInvariant) {
-      failures.push("Result output_hash mismatch across checkpoints, step_results, and effect_receipts.");
+      failures.push(
+        "Result body/hash invariant failed: missing or tampered step_results/effect_receipts output_json vs checkpoint output_hash."
+      );
     }
 
     const maxDonePerKey = doneCountByKey.size === 0 ? 0 : Math.max(...doneCountByKey.values());
@@ -1352,7 +1399,7 @@ export class CrucibleLedger {
       failures.push(`Key recorded multiple effect receipts (maxEffectsPerKey=${maxEffectsPerKey}).`);
     }
 
-    // Events sequence + zero extra START after DONE
+    // Events sequence + zero extra START after DONE + event payload hash parity
     const events = this.listEvents(runId);
     let missingOrDuplicateEventSeq = 0;
     const seenDoneKeys = new Set<string>();
@@ -1363,10 +1410,20 @@ export class CrucibleLedger {
       if (ev.key !== null) {
         if (ev.phase === "DONE" || ev.phase === "REJECTED" || ev.phase === "QUARANTINED") {
           seenDoneKeys.add(ev.key);
+          if (ev.result === null || ev.outputHash === null || canonicalHash(ev.result) !== ev.outputHash) {
+            resultHashInvariant = false;
+          }
+        } else if (ev.phase === "RECEIVED") {
+          if (ev.result === null || ev.outputHash === null || canonicalHash(ev.result) !== ev.outputHash) {
+            resultHashInvariant = false;
+          }
         } else if (ev.phase === "START" && seenDoneKeys.has(ev.key)) {
           extraStartAfterDone += 1;
         }
       }
+    }
+    if (!resultHashInvariant && !failures.some((f) => f.includes("Result body/hash invariant"))) {
+      failures.push("Event result payload hash mismatch against recorded output_hash.");
     }
     if (missingOrDuplicateEventSeq > 0) {
       failures.push(`Events sequence has ${missingOrDuplicateEventSeq} gap(s)/duplicate(s).`);
@@ -1412,23 +1469,38 @@ export class CrucibleLedger {
       failures.push("Failed to inspect git HEAD / diff for main immutability check.");
     }
 
-    // Derived JSONL matches DB events seq-for-seq
+    // Derived JSONL full event payload parity against DB rows + repo-relative POSIX path hygiene
     let jsonlMatchesDb = false;
+    let jsonlNoLocalPaths = false;
+    const localPathRe = /(^|[^A-Za-z0-9_])([A-Za-z]:\\|[A-Za-z]:\/(?!\/)|\/Users\/|\/home\/)/;
     if (fs.existsSync(jsonlPath)) {
       const lines = fs
         .readFileSync(jsonlPath, "utf8")
         .split(/\r?\n/)
         .filter((l) => l.trim().length > 0);
+      jsonlNoLocalPaths = lines.every((line) => !localPathRe.test(line));
       if (lines.length === events.length) {
         jsonlMatchesDb = lines.every((line, idx) => {
           try {
             const parsed = JSON.parse(line) as LedgerEvent;
-            return (
-              parsed.seq === events[idx].seq &&
-              parsed.phase === events[idx].phase &&
-              parsed.key === events[idx].key &&
-              parsed.outputHash === events[idx].outputHash
-            );
+            if (canonicalJson(parsed) !== canonicalJson(events[idx])) {
+              return false;
+            }
+            if (
+              parsed.key !== null &&
+              (parsed.phase === "RECEIVED" ||
+                parsed.phase === "DONE" ||
+                parsed.phase === "REJECTED" ||
+                parsed.phase === "QUARANTINED")
+            ) {
+              if (parsed.result === null || parsed.outputHash === null) {
+                return false;
+              }
+              if (canonicalHash(parsed.result) !== parsed.outputHash) {
+                return false;
+              }
+            }
+            return true;
           } catch {
             return false;
           }
@@ -1436,7 +1508,10 @@ export class CrucibleLedger {
       }
     }
     if (!jsonlMatchesDb) {
-      failures.push(`Derived JSONL at ${jsonlPath} is missing or out of sync with SQLite events table.`);
+      failures.push(`Derived JSONL at ${jsonlPath} is missing or out of sync with SQLite events table (full payload parity check failed).`);
+    }
+    if (!jsonlNoLocalPaths) {
+      failures.push(`Derived JSONL at ${jsonlPath} contains non-portable local filesystem path(s).`);
     }
 
     return {
@@ -1460,6 +1535,7 @@ export class CrucibleLedger {
         accountingMatches,
         mainUnchanged,
         jsonlMatchesDb,
+        jsonlNoLocalPaths,
       },
       failures,
     };

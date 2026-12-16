@@ -57,13 +57,13 @@ npm test
 - `dbIntegrityOk === true` (`PRAGMA integrity_check` returns `ok`)
 - `runCompleted === true`
 - `extraStartAfterDone === 0` (zero re-execution of steps already committed `DONE`)
-- `resultHashInvariant === true` (stored output matches canonical SHA-256 hash)
+- `resultHashInvariant === true` (every terminal checkpoint has a non-null `step_results` row whose recomputed canonical SHA-256 matches `checkpoint.outputHash`, plus matching `effect_receipts` and event payload hashes)
 - `maxDonePerKey <= 1` and `maxEffectsPerKey <= 1` per idempotency key
 - `missingOrDuplicateCheckpointSeq === 0` and `missingOrDuplicateEventSeq === 0`
 - `hashChainValid === true` (contiguous SHA-256 checkpoint chain from `GENESIS`)
 - `accountingMatches === true` (`expectedItems === done + rejected + heldOrQuarantined`) and `activeItems === 0`
 - `mainUnchanged === true` (`git rev-parse HEAD` equals recorded `baseSha`)
-- `jsonlMatchesDb === true` (`runs/<runId>.jsonl` matches SQLite `events` row-for-row)
+- `jsonlMatchesDb === true` (`runs/<runId>.jsonl` matches SQLite `events` full payload row-for-row with repo-relative POSIX paths only)
 
 Restarting an already completed `<UUID>` executes `0` new work (`"alreadyCompleted": true, "newWorkExecuted": 0`) and leaves `runs/<runId>.jsonl` byte-identical. Launching a second concurrent runner on an active `<UUID>` is rejected with exit code `3`.
 
@@ -84,7 +84,7 @@ The hardened domain library (`src/domain/`, `src/cli/`) processes JSONL order ev
 Run the CLI directly:
 
 ```bash
-npm run cli -- --config <warehouses.json> --events <events.jsonl>
+npm run cli -- --warehouses <warehouses.json> --events <events.jsonl>
 ```
 
 ---
@@ -101,7 +101,7 @@ npm run cli -- --config <warehouses.json> --events <events.jsonl>
    ```bash
    npm run probe -- --cases 3
    ```
-3. Ensure `tirion` is installed and reachable on `PATH` (or set `TIRION_BIN`), then run an autonomous shift or throughput calibration:
+3. Ensure `tirion` is installed and reachable on `PATH` (or set `TIRION_BIN`), then run an autonomous shift (full M1–M5 mutation pool -> Omega triage -> Tirion worktree patches on genuinely survived sites -> disjoint 50k-stream oracle slices) or throughput calibration:
    ```bash
    npm run shift -- --run-id <UUID>
    npm run calibrate -- --run-id <UUID>
@@ -147,17 +147,17 @@ This verifies that combined `src/domain/` + `src/cli/` line coverage is `>= 80%`
    - Canonical SHA-256 `itemId = H([baseSha, kind, targetKey, seed, policyHash])` and `idempotencyKey = ns1/<runId>/<itemId>/<step>/<inputHash>`.
    - Each stage commits `INTENT` before execution, persists isolated artifacts and `RECEIVED` immediately after execution, and atomically commits the Omega `after_superstep` checkpoint + `DONE` + effect receipt + derived JSONL event in one transaction.
 2. **Compiler-API Single-Node Mutator (`src/crucible/mutator.ts`, `src/crucible/mutator-runner.ts`):**
-   - Five strict type-checked operators (`M1` numeric `<`/`<=`/`>`/`>=`, `M2` pure boolean `&&`/`||`, `M3` single null/undefined `===`/`!==` guard, `M4` integer `+`/`-`, `M5` non-literal sync boolean return negation) applied via in-memory overlay with immutable `src/`.
+   - Five strict type-checked operators (`M1` numeric `<`/`<=`/`>`/`>=`, `M2` pure side-effect-free boolean `&&`/`||` excluding call/assignment/update RHS, `M3` single null/undefined `===`/`!==` guard, `M4` strict integer `+`/`-` excluding floats/division and `for`-loop headers, `M5` non-literal sync boolean return negation) applied via in-memory overlay with immutable `src/`.
 3. **Independent Read-Only 4-Gate Anti-Cheat Verifier (`src/crucible/verifier.ts`):**
    - **Gate 1 — `SCOPE`:** enforces pre-registered `allowedPaths`, `<= 60` total diff lines, max 1 new test file (or 1 function + 1 regression file for fixes), and blocks deletes/renames/symlinks/config edits.
-   - **Gate 2 — `TEST_PRESERVATION`:** verifies SHA-256 identity of existing tests, helpers, and `package.json`, ensures zero missing baseline test IDs and non-decreasing assertion counts, and blocks `.skip`/`.only`/`.todo`, `@ts-ignore`, `eslint-disable`, `NOSONAR`, snapshot updates, empty `catch`, and vacuous assertions via AST & comment scanning.
-   - **Gate 3 — `FIX_INTEGRITY`:** rejects removed exports, decreased validation guards, `process.env` / hardcoded case branches in `src/`, and target mocking; compiles cleanly and passes full suite + 2 unseen-seed property runs + zero kill regressions.
-   - **Gate 4 — `KILL_PROOF`:** proves new tests pass on clean base and fail with `AssertionError` on the exact target mutant (while baseline suite still passes on the mutant); for product fixes, proves the regression fails on unpatched base and passes on patched candidate.
+   - **Gate 2 — `TEST_PRESERVATION`:** verifies SHA-256 identity of existing tests, helpers, and `package.json`, ensures zero missing baseline test IDs and non-decreasing assertion counts across the full default baseline suite, and blocks `.skip`/`.only`/`.todo`, `@ts-ignore`, `eslint-disable`, `NOSONAR`, snapshot updates, empty `catch`, and vacuous assertions via AST & comment scanning.
+   - **Gate 3 — `FIX_INTEGRITY`:** rejects removed exports, decreased validation guards, `process.env` / hardcoded case branches in `src/`, and target mocking; compiles cleanly and passes full baseline suite + 2 unseen-seed property runs + zero regressions on `priorKilledSiteIds`.
+   - **Gate 4 — `KILL_PROOF`:** proves new tests pass on clean base and fail with `AssertionError` on the exact target mutant (while the full default baseline suite still passes on the mutant); for product fixes, proves the regression fails on unpatched base and passes on patched candidate. Verified candidates are committed onto an isolated local branch (`crucible/cand-<run>-<item>`, leaving `main` immutable) with `candidateHeadSha !== baseSha`.
 4. **Fail-Closed SonarQube Cloud Promotion Gate (`src/crucible/sonar.ts`, `.github/workflows/sonar.yml`):**
    - Uses default SonarQube Cloud Quality Gate with zero custom exclusions (`sonar-project.properties`).
    - Binds `projectKey + baseSha + headSha + analysisId + gateStatus + utc` via SonarQube Cloud Web API (`/api/qualitygates/project_status`, `/api/project_analyses/search`, `/api/project_pull_requests/list`, `/api/issues/search`, `/api/hotspots/search`, `/api/measures/component`).
-   - Fail-closed: blocks promotion on `NONE`, `ERROR`, `NOT_COMPUTED`, `WARN`, HTTP/network errors, base branch drift, stale analyzed SHA, any unreviewed security hotspot (`TO_REVIEW`), or new-code coverage `< 80%` / duplication `> 3%` / new bugs or vulnerabilities `> 0` / maintainability below `A` (catching `< 20`-line diffs where default gate conditions may be skipped).
-   - Nighttime workers hold zero remote write or merge permissions; unanalyzed local candidates stay `LOCAL_VERIFIED_PENDING_SONAR` until CI analyzes the exact SHA.
+   - Fail-closed: rejects promotion if `candidateHeadSha === baseSha`, on `NONE`, `ERROR`, `NOT_COMPUTED`, `WARN`, HTTP/network errors, base branch drift, stale or inconsistent `analysisId`/SHA, any unreviewed security hotspot (`TO_REVIEW`), or if any of the 5 required new-code metrics (`new_bugs`, `new_vulnerabilities`, `new_maintainability_rating`, `new_coverage`, `new_duplicated_lines_density`) is missing/null or breaches threshold (`new_coverage < 80%`, `new_duplicated_lines_density > 3%`, `new_bugs > 0`, `new_vulnerabilities > 0`, maintainability below `A`).
+   - Nighttime workers hold zero remote write or merge permissions; unanalyzed local candidates stay `LOCAL_VERIFIED_PENDING_SONAR` until CI analyzes the exact `candidateHeadSha`.
 
 ---
 
@@ -173,6 +173,6 @@ This verifies that combined `src/domain/` + `src/cli/` line coverage is `>= 80%`
 
 ## 6. AI Tooling Disclosure (Rule 03)
 
-- **Tirion CLI** (local Ollama `ns-coder`): used to implement product CLI/domain code, targeted boundary tests, and isolated worktree edits during development and throughput calibration.
-- **Omega** (`@future-agi/omega-core`, `@future-agi/omega-sdk`, `@future-agi/omega-memory`): orchestrates the 6-stage durable workflow relay, checkpoint recovery, and local mutation-triage tool calling.
-- **Auxiliary AI assistance:** Planning, architecture review, verification harness scaffolding, and documentation editing were assisted by LLM coding assistants. All code, tests, coverage numbers, and recovery runs were executed and verified locally on this repository.
+- **Tirion CLI (`v0.5.0.983`, local Ollama `ns-coder`):** Used for domain/CLI implementation, boundary tests, bug fixes, and isolated worktree edits during development and autonomous shifts. Tirion session IDs are recorded directly in git commit history (including `8b327ce` `sess_2210f7ad4a22573c`, `985b82f` `sess_4dc006545dead11d`, `2ad3888` `sess_cbcff1af6288379b`, `078704b` `sess_edacee110ccedf09`, `76d04d4` `sess_a280227e4c76a5b7`, and `2a73e42` `sess_17835375da694049`).
+- **Omega (`@future-agi/omega-core@1.4.2`, `@future-agi/omega-sdk@1.4.2`, `@future-agi/omega-memory@1.4.2`):** Orchestrates the 6-stage durable workflow relay (`AgentWorkflowRunner`), checkpoint recovery, and local mutation-triage tool calling over loopback (`127.0.0.1:11434/v1`).
+- **Auxiliary AI Tools:** **Antigravity (Gemini 4 Neon)** and **OpenAI Codex (GPT-6.3 Astra)** were used for architecture planning, verification harness scaffolding, pre-publication auditing, and documentation editing. All code, tests, coverage metrics, and crash-recovery runs were executed and verified locally on this repository.

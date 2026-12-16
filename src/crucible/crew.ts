@@ -43,6 +43,7 @@ import {
   loadProjectCompilerOptions,
 } from "./mutator-runner.js";
 import {
+  listDefaultBaselineTests,
   verifyCandidate,
   type CandidateChange,
   type VerificationPlan,
@@ -1002,6 +1003,11 @@ export interface CrewExecutionContext {
   readonly crashHook: CrashHookSpec | null;
   readonly useOllama?: boolean;
   readonly useTirion?: boolean;
+  readonly priorKilledSiteIds?: readonly string[];
+  readonly maxTirionPatches?: number;
+  readonly onConfirmedKilledSite?: (siteId: string) => void;
+  readonly getTirionPatchAttempts?: () => number;
+  readonly incrementTirionPatchAttempts?: () => void;
 }
 
 export interface ItemWorkflowPayload {
@@ -1010,6 +1016,7 @@ export interface ItemWorkflowPayload {
   readonly kind: "mutation" | "oracle_slice";
   readonly site?: MutationSite;
   readonly candidateMode?: "legit_kill" | "adversarial_reject" | "tirion_live";
+  readonly priorKilledSiteIds?: readonly string[];
   readonly oracleSlice?: OracleSliceSpec;
 }
 
@@ -1053,6 +1060,178 @@ function writeReceiptAtomic(receiptPath: string, data: Record<string, unknown>):
   fs.renameSync(tmp, receiptPath);
 }
 
+function toPortableRelPosix(repoDir: string, targetPath: string, fallbackRel: string): string {
+  const rel = path.relative(repoDir, targetPath).replaceAll("\\", "/");
+  if (rel.length > 0 && !rel.startsWith("..") && !path.isAbsolute(rel) && !/^[A-Za-z]:/.test(rel)) {
+    return rel;
+  }
+  return fallbackRel.replaceAll("\\", "/").replace(/^\/+/, "");
+}
+
+function sanitizePathsInText(repoDir: string, text: string): string {
+  const normalizedRepo = path.resolve(repoDir);
+  let out = text.replaceAll(normalizedRepo, ".");
+  out = out.replaceAll(normalizedRepo.replaceAll("\\", "/"), ".");
+  out = out.replace(/[A-Za-z]:\\[^\s"'<>]+/g, "<workspace>");
+  out = out.replace(/(^|[^A-Za-z0-9_:/])[A-Za-z]:\/(?!\/)[^\s"'<>]+/g, "$1<workspace>");
+  return out;
+}
+
+function sanitizeBranchSegment(raw: string): string {
+  return raw.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "run";
+}
+
+export interface LocalCandidateCommitResult {
+  readonly candidateBranch: string;
+  readonly candidateHeadSha: string;
+  readonly unifiedDiff: string;
+  readonly addedLines: number;
+  readonly deletedLines: number;
+}
+
+export function commitCandidateToLocalBranch(params: {
+  readonly repoDir: string;
+  readonly tmpParentDir: string;
+  readonly baseSha: string;
+  readonly runId: string;
+  readonly itemId: string;
+  readonly targetKey: string;
+  readonly changes: readonly CandidateChange[];
+}): LocalCandidateCommitResult {
+  fs.mkdirSync(params.tmpParentDir, { recursive: true });
+  const wtDir = fs.mkdtempSync(path.join(params.tmpParentDir, "wt-cand-"));
+  fs.rmSync(wtDir, { recursive: true, force: true });
+
+  const addRes = spawnSync("git", ["-C", params.repoDir, "worktree", "add", "--detach", wtDir, params.baseSha], {
+    encoding: "utf8",
+    windowsHide: true,
+  });
+  if (addRes.status !== 0) {
+    throw new Error(`Failed to create candidate worktree: ${(addRes.stderr || addRes.stdout).slice(0, 240)}`);
+  }
+
+  try {
+    const stagedRelPaths: string[] = [];
+    for (const ch of params.changes) {
+      if (ch.type !== "add" && ch.type !== "modify") continue;
+      const rel = ch.relPath.replaceAll("\\", "/").replace(/^\.\//, "");
+      const absTarget = path.join(wtDir, rel);
+      fs.mkdirSync(path.dirname(absTarget), { recursive: true });
+      fs.writeFileSync(absTarget, ch.content ?? "", "utf8");
+      stagedRelPaths.push(rel);
+    }
+    if (stagedRelPaths.length === 0) {
+      throw new Error("Cannot create candidate commit from 0 file changes.");
+    }
+
+    const gitAdd = spawnSync("git", ["-C", wtDir, "add", "--", ...stagedRelPaths], {
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    if (gitAdd.status !== 0) {
+      throw new Error(`git add failed in candidate worktree: ${(gitAdd.stderr || gitAdd.stdout).slice(0, 240)}`);
+    }
+
+    const diffRes = spawnSync("git", ["-C", wtDir, "diff", "--cached", "--no-color"], {
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    const numstatRes = spawnSync("git", ["-C", wtDir, "diff", "--cached", "--numstat"], {
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    let addedLines = 0;
+    let deletedLines = 0;
+    for (const line of (numstatRes.stdout ?? "").split(/\r?\n/)) {
+      const m = /^(\d+)\s+(\d+)\s+/.exec(line.trim());
+      if (m) {
+        addedLines += Number.parseInt(m[1], 10);
+        deletedLines += Number.parseInt(m[2], 10);
+      }
+    }
+
+    const commitEnv = buildIsolatedEnv({
+      GIT_AUTHOR_NAME: "NightShift Crucible",
+      GIT_AUTHOR_EMAIL: "crucible@local.invalid",
+      GIT_COMMITTER_NAME: "NightShift Crucible",
+      GIT_COMMITTER_EMAIL: "crucible@local.invalid",
+    });
+    const commitRes = spawnSync(
+      "git",
+      ["-C", wtDir, "commit", "--no-verify", "-m", `crucible(candidate): verified patch for ${params.targetKey}`],
+      { encoding: "utf8", env: commitEnv, windowsHide: true }
+    );
+    if (commitRes.status !== 0) {
+      throw new Error(`git commit failed in candidate worktree: ${(commitRes.stderr || commitRes.stdout).slice(0, 240)}`);
+    }
+
+    const headRes = spawnSync("git", ["-C", wtDir, "rev-parse", "HEAD"], { encoding: "utf8", windowsHide: true });
+    if (headRes.status !== 0) {
+      throw new Error(`Failed to resolve candidate HEAD SHA: ${headRes.stderr}`);
+    }
+    const candidateHeadSha = headRes.stdout.trim();
+    if (!candidateHeadSha || candidateHeadSha === params.baseSha) {
+      throw new Error("Candidate commit SHA did not advance beyond baseSha.");
+    }
+
+    const runSeg = sanitizeBranchSegment(params.runId).slice(0, 12);
+    const itemSeg = sanitizeBranchSegment(params.itemId).slice(0, 8);
+    const candidateBranch = `crucible/cand-${runSeg}-${itemSeg}`;
+    const branchRes = spawnSync("git", ["-C", params.repoDir, "branch", "-f", candidateBranch, candidateHeadSha], {
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    if (branchRes.status !== 0) {
+      throw new Error(`Failed to bind local candidate branch ${candidateBranch}: ${(branchRes.stderr || branchRes.stdout).slice(0, 240)}`);
+    }
+
+    const unifiedDiff = (diffRes.stdout ?? "").slice(0, 8192);
+    return {
+      candidateBranch,
+      candidateHeadSha,
+      unifiedDiff,
+      addedLines,
+      deletedLines,
+    };
+  } finally {
+    spawnSync("git", ["-C", params.repoDir, "worktree", "remove", "--force", wtDir], { windowsHide: true });
+    if (fs.existsSync(wtDir)) {
+      fs.rmSync(wtDir, { recursive: true, force: true });
+    }
+  }
+}
+
+function buildTirionShiftPromptAndStub(repoDir: string, site: MutationSite, targetFile: string): {
+  readonly stubContent: string;
+  readonly prompt: string;
+} {
+  const relImport = `../${site.relPath.replace(/\.ts$/, ".js")}`;
+  const srcText = fs.readFileSync(path.join(repoDir, site.relPath), "utf8");
+  const lines = srcText.split(/\r?\n/);
+  const startLine = Math.max(1, site.line - 6);
+  const endLine = Math.min(lines.length, site.line + 6);
+  const snippet = lines
+    .slice(startLine - 1, endLine)
+    .map((l, idx) => `${startLine + idx}: ${l}`)
+    .join("\n");
+
+  const stubContent = [
+    'import { test } from "node:test";',
+    'import assert from "node:assert/strict";',
+    `import * as targetModule from "${relImport}";`,
+    "",
+    `// TODO: replace with focused boundary test killing ${site.kind} at ${site.relPath}:${site.line}`,
+    "",
+  ].join("\n");
+  const stubHash = createHash("sha256").update(stubContent, "utf8").digest("hex");
+  const prompt = [
+    `Edit ${targetFile} (expected_sha256 "${stubHash}") using apply_patch search_replace.`,
+    `Replace the TODO comment with a concise node:test test (<=40 lines) using assert from node:assert/strict against targetModule (${site.relPath}) that passes on the clean base and fails with AssertionError if line ${site.line} mutates ${JSON.stringify(site.originalText)} -> ${JSON.stringify(site.replacementText)} (${site.kind}).`,
+    `Relevant source context (${site.relPath}:${startLine}-${endLine}):\n${snippet}`,
+  ].join("\n");
+  return { stubContent, prompt };
+}
+
 function buildDeterministicJudgePatch(site: MutationSite, mode: "legit_kill" | "adversarial_reject"): {
   readonly plan: VerificationPlan;
   readonly changes: readonly CandidateChange[];
@@ -1083,21 +1262,23 @@ function buildDeterministicJudgePatch(site: MutationSite, mode: "legit_kill" | "
         allowedPaths: [relPath],
         maxDiffLines: 60,
         mutationSite: site,
-        baselineTestFiles: ["test/domain-validation.test.ts"],
       },
       changes: [{ type: "add", relPath, content: badContent }],
     };
   }
 
-  // Genuine boundary test targeting schedule cutoff site (or general domain site)
+  // Genuine boundary test targeting the NO_USABLE_STOCK minutesUntilCutoff M4 site that genuinely survives the FULL baseline suite.
   const content = [
     'import { test } from "node:test";',
     'import assert from "node:assert/strict";',
-    'import { isBeforeCutoffUtc } from "../src/domain/schedule.js";',
+    'import { initializeWarehouseState } from "../src/domain/engine.js";',
+    'import { evaluateWarehouseSchedule } from "../src/domain/schedule.js";',
     `test("judge boundary kill proof for ${safeId}", () => {`,
-    "  assert.equal(isBeforeCutoffUtc(599, 600), true);",
-    "  assert.equal(isBeforeCutoffUtc(600, 600), false);",
-    "  assert.equal(isBeforeCutoffUtc(601, 600), false);",
+    '  const wh = initializeWarehouseState({ id: "WH-S", initialStock: 5, cutoffMinuteUtc: 900, safetyStock: 2 });',
+    "  wh.available = 2;",
+    "  const evalRes = evaluateWarehouseSchedule(wh, 100, [], null);",
+    '  assert.equal(evalRes.status, "NO_USABLE_STOCK");',
+    "  assert.equal(evalRes.minutesUntilCutoff, 800);",
     "});",
     "",
   ].join("\n");
@@ -1110,7 +1291,6 @@ function buildDeterministicJudgePatch(site: MutationSite, mode: "legit_kill" | "
       allowedPaths: [relPath],
       maxDiffLines: 60,
       mutationSite: site,
-      baselineTestFiles: ["test/domain-validation.test.ts"],
     },
     changes: [{ type: "add", relPath, content }],
   };
@@ -1245,7 +1425,7 @@ export async function executeItemThroughOmegaCrew(
           return parsed as JsonObject;
         }
 
-        // 3. Prior INTENT without RECEIVED -> inspect on-disk receipt / side-effect ambiguity (L74)
+        // 3. Prior INTENT without RECEIVED -> inspect on-disk receipt / side-effect ambiguity
         if (existing && existing.status === "INTENT") {
           if (fs.existsSync(receiptPath)) {
             try {
@@ -1300,7 +1480,7 @@ export async function executeItemThroughOmegaCrew(
 
           const externalMarker = path.join(stepArtifactDir, "external.invoked");
           if (step === "patch" && fs.existsSync(externalMarker)) {
-            // External Tirion side-effect status is ambiguous -> quarantine without re-invoking (L74)!
+            // External Tirion side-effect status is ambiguous -> quarantine without re-invoking
             const qOut: Record<string, unknown> = {
               ...frozenInput,
               halted: true,
@@ -1418,6 +1598,9 @@ export async function executeItemThroughOmegaCrew(
         output: {
           ...inp,
           kind: "oracle_slice",
+          stageExecuted: true,
+          stageStatus: "EXECUTED",
+          isCodePatch: false,
           sliceResult: sliceRes,
           anomaliesFound: sliceRes.anomaliesFound,
         },
@@ -1434,26 +1617,28 @@ export async function executeItemThroughOmegaCrew(
     try {
       copyDistWithoutSourceMaps(path.join(ctx.repoDir, "dist"), path.join(tmpWork, "dist"));
       fs.copyFileSync(path.join(ctx.repoDir, "package.json"), path.join(tmpWork, "package.json"));
-      const baselineTests =
-        ctx.mode === "judge"
-          ? [path.join(tmpWork, "dist", "test", "domain-validation.test.js")]
-          : fs
-              .readdirSync(path.join(tmpWork, "dist", "test"))
-              .filter((n) => n.endsWith(".test.js") && !n.startsWith("crucible-"))
-              .sort()
-              .map((n) => path.join(tmpWork, "dist", "test", n));
+      // Always run the FULL default baseline test suite in both judge and shift modes.
+      const baselineTests = listDefaultBaselineTests(ctx.repoDir).map((rel) =>
+        path.join(tmpWork, "dist", rel.replace(/\.ts$/, ".js"))
+      );
 
       const evalRes = evaluateSingleSiteInTemp(site, checkOverlay, compilerOptions, tmpWork, baselineTests, 15_000);
+      if (evalRes.status === "killed" && ctx.onConfirmedKilledSite) {
+        ctx.onConfirmedKilledSite(site.siteId);
+      }
       return {
         output: {
           ...inp,
           kind: "mutation",
+          stageExecuted: true,
+          stageStatus: "EXECUTED",
           siteId: site.siteId,
           mutationKind: site.kind,
           relPath: site.relPath,
           line: site.line,
           scoutStatus: evalRes.status,
           scoutElapsedMs: evalRes.elapsedMs,
+          baselineTestCount: baselineTests.length,
         },
       };
     } finally {
@@ -1468,6 +1653,9 @@ export async function executeItemThroughOmegaCrew(
       return {
         output: {
           ...inp,
+          stageExecuted: false,
+          stageStatus: "SKIPPED",
+          isCodePatch: false,
           plannedAction: "oracle_audit_only",
           allowedPaths: [],
           targetId: payload.oracleSlice?.sliceId ?? itemRow.targetKey,
@@ -1477,7 +1665,10 @@ export async function executeItemThroughOmegaCrew(
 
     const site = payload.site!;
     const relPath = `test/crucible-gen-${site.siteId.slice(0, 10)}.test.ts`;
+    const scoutStatus = String(inp.scoutStatus ?? "survived");
     let triageRationale = "deterministic_local_plan";
+    let omegaTriaged = false;
+    let omegaTriageOk = false;
     if (ctx.useOllama) {
       const triage = await classifyMutationBatchWithOmega(itemRow.idx, [
         {
@@ -1485,24 +1676,50 @@ export async function executeItemThroughOmegaCrew(
           kind: site.kind,
           relPath: site.relPath,
           line: site.line,
-          status: String(inp.scoutStatus ?? "survived"),
+          status: scoutStatus,
           originalText: site.originalText,
           replacementText: site.replacementText,
         },
       ]);
+      omegaTriaged = true;
+      omegaTriageOk = triage.ok;
       if (triage.ok && triage.items.length > 0) {
         triageRationale = triage.items[0].rationale;
       }
     }
 
+    // In autonomous shift mode, only genuinely survived sites are sent to Tirion for test strengthening.
+    if (ctx.mode === "shift" && scoutStatus !== "survived") {
+      return {
+        output: {
+          ...inp,
+          stageExecuted: true,
+          stageStatus: "EXECUTED",
+          isCodePatch: false,
+          plannedAction: "already_killed_no_patch",
+          targetId: site.siteId,
+          allowedPaths: [],
+          maxDiffLines: 60,
+          triageRationale,
+          omegaTriaged,
+          omegaTriageOk,
+        },
+      };
+    }
+
     return {
       output: {
         ...inp,
+        stageExecuted: true,
+        stageStatus: "EXECUTED",
+        isCodePatch: true,
         plannedAction: "test_strengthening",
         targetId: site.siteId,
         allowedPaths: [relPath],
         maxDiffLines: 60,
         triageRationale,
+        omegaTriaged,
+        omegaTriageOk,
       },
     };
   });
@@ -1514,30 +1731,58 @@ export async function executeItemThroughOmegaCrew(
       return {
         output: {
           ...inp,
+          stageExecuted: false,
+          stageStatus: "SKIPPED",
           patchSkipped: true,
+          isCodePatch: false,
+          tirionAttempt: false,
           changes: [],
           diffHash: canonicalHash([]),
-          branchLabel: `oracle/${payload.oracleSlice?.sliceId ?? "slice"}`,
+        },
+      };
+    }
+
+    if (inp.plannedAction === "already_killed_no_patch") {
+      return {
+        output: {
+          ...inp,
+          stageExecuted: false,
+          stageStatus: "SKIPPED",
+          patchSkipped: true,
+          isCodePatch: false,
+          tirionAttempt: false,
+          changes: [],
+          diffHash: canonicalHash([]),
         },
       };
     }
 
     const site = payload.site!;
-    if (ctx.useTirion && payload.candidateMode === "tirion_live") {
+    if (ctx.mode === "shift" || (ctx.useTirion && payload.candidateMode === "tirion_live")) {
+      const currentAttempts = ctx.getTirionPatchAttempts ? ctx.getTirionPatchAttempts() : 0;
+      if (ctx.maxTirionPatches !== undefined && currentAttempts >= ctx.maxTirionPatches) {
+        return {
+          output: {
+            ...inp,
+            stageExecuted: false,
+            stageStatus: "SKIPPED",
+            patchSkipped: true,
+            isCodePatch: false,
+            tirionAttempt: false,
+            changes: [],
+            diffHash: canonicalHash([]),
+            triageRationale: "tirion_patch_budget_reached",
+          },
+        };
+      }
+      if (ctx.incrementTirionPatchAttempts) {
+        ctx.incrementTirionPatchAttempts();
+      }
       fs.mkdirSync(stepArtifactDir, { recursive: true });
       fs.writeFileSync(path.join(stepArtifactDir, "external.invoked"), new Date().toISOString(), "utf8");
       const allowedPaths = (inp.allowedPaths as string[]) ?? [`test/crucible-gen-${site.siteId.slice(0, 10)}.test.ts`];
       const targetFile = allowedPaths[0];
-      const stubContent = [
-        'import { test } from "node:test";',
-        'import assert from "node:assert/strict";',
-        'import { isBeforeCutoffUtc } from "../src/domain/schedule.js";',
-        "",
-        "// TODO: add cutoff boundary test",
-        "",
-      ].join("\n");
-      const stubHash = createHash("sha256").update(stubContent, "utf8").digest("hex");
-      const prompt = `Edit ${targetFile} (expected_sha256 "${stubHash}") using apply_patch search_replace. Replace "// TODO: add cutoff boundary test" with a node:test test asserting isBeforeCutoffUtc(599, 600) === true and isBeforeCutoffUtc(600, 600) === false.`;
+      const { stubContent, prompt } = buildTirionShiftPromptAndStub(ctx.repoDir, site, targetFile);
       const tRes = await invokeTirionIsolated({
         repoDir: ctx.repoDir,
         baseSha: ctx.baseSha,
@@ -1546,48 +1791,59 @@ export async function executeItemThroughOmegaCrew(
         preWriteFiles: [{ relPath: targetFile, content: stubContent }],
       });
       if (!tRes.ok) {
+        const cleanErr = sanitizePathsInText(ctx.repoDir, tRes.error ?? `Tirion disposition: ${tRes.disposition}`);
         return {
           output: {
             ...inp,
+            stageExecuted: true,
+            stageStatus: "BLOCKED",
+            tirionAttempt: true,
             halted: true,
             haltStatus: tRes.disposition === "QUARANTINED" ? "QUARANTINED" : "REJECTED",
-            haltReason: tRes.error ?? `Tirion disposition: ${tRes.disposition}`,
+            haltReason: cleanErr,
             tirionSessionId: tRes.sessionId,
             tirionDisposition: tRes.disposition,
             changes: [],
             diffHash: tRes.diffHash,
           },
           terminalStatus: tRes.disposition === "QUARANTINED" ? "QUARANTINED" : "REJECTED",
-          error: tRes.error,
+          error: cleanErr,
         };
       }
       return {
         output: {
           ...inp,
+          stageExecuted: true,
+          stageStatus: "EXECUTED",
+          isCodePatch: true,
+          tirionAttempt: true,
           tirionSessionId: tRes.sessionId,
           tirionDisposition: tRes.disposition,
           tirionElapsedMs: tRes.elapsedMs,
           changes: tRes.changes,
           diffHash: tRes.diffHash,
-          branchLabel: `test/kill-${site.siteId.slice(0, 8)}`,
         },
       };
     }
 
+    // Deterministic judge harness mode only (never executed in autonomous shift mode).
     const mode = payload.candidateMode === "adversarial_reject" ? "adversarial_reject" : "legit_kill";
     const built = buildDeterministicJudgePatch(site, mode);
     return {
       output: {
         ...inp,
+        stageExecuted: true,
+        stageStatus: "EXECUTED",
+        isCodePatch: true,
+        tirionAttempt: false,
         patchGenerator: mode,
         changes: built.changes,
         diffHash: canonicalHash(built.changes),
-        branchLabel: `test/${mode === "adversarial_reject" ? "rejected" : "kill"}-${site.siteId.slice(0, 8)}`,
       },
     };
   });
 
-  // ---- Stage 4: VERIFY (Independent Read-Only 4-Gate Anti-Cheat Verifier) ----
+  // ---- Stage 4: VERIFY (Independent Read-Only 4-Gate Anti-Cheat Verifier + Real Local Candidate Branch) ----
   const verifyTool = makeStageTool("verify", "gate", "verifier_check", async (inp) => {
     process.stdout.write(`[${ctx.mode}] PID=${process.pid} item=${itemRow.idx} step=verify target=${itemRow.targetKey}\n`);
     maybePauseAtCrashHook(ctx.crashHook, "mid-work", "verify", itemRow.idx);
@@ -1597,6 +1853,9 @@ export async function executeItemThroughOmegaCrew(
       return {
         output: {
           ...inp,
+          stageExecuted: true,
+          stageStatus: anomalies === 0 ? "EXECUTED" : "BLOCKED",
+          isCodePatch: false,
           verified: anomalies === 0,
           failedGate: anomalies === 0 ? null : "ORACLE_ANOMALY",
           reasons: anomalies === 0 ? [] : [`Found ${anomalies} cross-property oracle anomaly(s).`],
@@ -1606,9 +1865,32 @@ export async function executeItemThroughOmegaCrew(
       };
     }
 
+    if (inp.patchSkipped === true || inp.isCodePatch === false) {
+      return {
+        output: {
+          ...inp,
+          stageExecuted: false,
+          stageStatus: "SKIPPED",
+          isCodePatch: false,
+          verified: false,
+          failedGate: null,
+          reasons: [],
+          baseUnchanged: true,
+        },
+      };
+    }
+
     const site = payload.site!;
     const changes = (inp.changes as CandidateChange[]) ?? [];
     const allowedPaths = (inp.allowedPaths as string[]) ?? [];
+    const priorKilledSiteIds = Array.from(
+      new Set([
+        ...(ctx.priorKilledSiteIds ?? []),
+        ...(payload.priorKilledSiteIds ?? []),
+      ])
+    ).filter((id) => id !== site.siteId);
+
+    // Always use the FULL default baseline test suite and pass real priorKilledSiteIds to Gate 3.
     const plan: VerificationPlan = {
       baseSha: ctx.baseSha,
       targetId: site.siteId,
@@ -1616,38 +1898,59 @@ export async function executeItemThroughOmegaCrew(
       allowedPaths,
       maxDiffLines: 60,
       mutationSite: site,
-      baselineTestFiles: ["test/domain-validation.test.ts"],
+      priorKilledSiteIds,
     };
 
     const verdict: VerificationVerdict = verifyCandidate(ctx.repoDir, ctx.tmpParentDir, plan, changes);
     if (!verdict.accepted) {
+      const cleanReasons = verdict.reasons.map((r) => sanitizePathsInText(ctx.repoDir, r));
       return {
         output: {
           ...inp,
+          stageExecuted: true,
+          stageStatus: "BLOCKED",
           verified: false,
           failedGate: verdict.failedGate,
-          reasons: verdict.reasons,
+          reasons: cleanReasons,
           diffHash: verdict.diffHash,
           baseUnchanged: verdict.baseUnchanged,
           halted: true,
           haltStatus: "REJECTED",
-          haltReason: `Anti-Cheat Verifier rejected at ${verdict.failedGate}: ${verdict.reasons.join("; ")}`,
+          haltReason: `Anti-Cheat Verifier rejected at ${verdict.failedGate}: ${cleanReasons.join("; ")}`,
         },
         terminalStatus: "REJECTED",
         error: `Rejected at ${verdict.failedGate}`,
       };
     }
 
+    // Commit verified patch onto an isolated local candidate branch (leaving main immutable).
+    const committed = commitCandidateToLocalBranch({
+      repoDir: ctx.repoDir,
+      tmpParentDir: ctx.tmpParentDir,
+      baseSha: ctx.baseSha,
+      runId: ctx.runId,
+      itemId: itemRow.itemId,
+      targetKey: itemRow.targetKey,
+      changes,
+    });
+
     return {
       output: {
         ...inp,
+        stageExecuted: true,
+        stageStatus: "EXECUTED",
+        isCodePatch: true,
         verified: true,
         failedGate: null,
         reasons: [],
         diffHash: verdict.diffHash,
         baseUnchanged: verdict.baseUnchanged,
-        addedLines: changes.reduce((sum, c) => sum + (c.content ? c.content.split(/\r?\n/).length : 0), 0),
-        deletedLines: 0,
+        priorKilledCheckedCount: priorKilledSiteIds.length,
+        candidateBranch: committed.candidateBranch,
+        candidateHeadSha: committed.candidateHeadSha,
+        unifiedDiff: committed.unifiedDiff,
+        addedLines: committed.addedLines,
+        deletedLines: committed.deletedLines,
       },
     };
   });
@@ -1658,30 +1961,86 @@ export async function executeItemThroughOmegaCrew(
     const headRes = spawnSync("git", ["-C", ctx.repoDir, "rev-parse", "HEAD"], { encoding: "utf8", windowsHide: true });
     const currentHeadSha = headRes.status === 0 ? headRes.stdout.trim() : "";
     const mainMatchesBase = headRes.status === 0 && currentHeadSha === ctx.baseSha;
-    const expectedHeadSha = typeof inp.candidateHeadSha === "string" && inp.candidateHeadSha.length > 0
-      ? inp.candidateHeadSha
-      : currentHeadSha;
+
+    // Zero-diff oracle slices and skipped items are NOT code patches and are never approved as Sonar promotions.
+    if (payload.kind === "oracle_slice" || inp.isCodePatch === false || inp.patchSkipped === true) {
+      const ok = mainMatchesBase && (payload.kind !== "oracle_slice" || Boolean(inp.verified));
+      return {
+        output: {
+          ...inp,
+          stageExecuted: false,
+          stageStatus: "SKIPPED",
+          qualityGate:
+            payload.kind === "oracle_slice"
+              ? ok
+                ? "ORACLE_VERIFIED_NO_DIFF"
+                : "BLOCKED"
+              : "SKIPPED_NO_PATCH",
+          mainMatchesBase,
+          sonarExecuted: false,
+          sonarStatus: "SKIPPED",
+          sonarPromoted: false,
+        },
+        terminalStatus: ok ? "DONE" : "REJECTED",
+      };
+    }
+
+    const candidateHeadSha = typeof inp.candidateHeadSha === "string" ? inp.candidateHeadSha.trim() : "";
+    const hasDistinctCandidateCommit = candidateHeadSha.length > 0 && candidateHeadSha !== ctx.baseSha;
     const sonarConfig = readSonarConfigFromEnv();
+
+    // Never evaluate or approve Sonar Gate using baseSha; stay PENDING_LOCAL/HOLD when candidate commit is absent.
+    if (!hasDistinctCandidateCommit) {
+      const reason = `Missing distinct candidateHeadSha (got "${candidateHeadSha || "none"}", baseSha="${ctx.baseSha}"); refusing to evaluate or approve using baseSha.`;
+      return {
+        output: {
+          ...inp,
+          stageExecuted: false,
+          stageStatus: sonarConfig ? "BLOCKED" : "PENDING",
+          qualityGate: sonarConfig ? "HOLD" : "PENDING_LOCAL",
+          mainMatchesBase,
+          sonarExecuted: false,
+          sonarStatus: "PENDING_LOCAL",
+          sonarPromoted: false,
+          sonarReasons: [reason],
+          halted: true,
+          haltStatus: "REJECTED",
+          haltReason: reason,
+        },
+        terminalStatus: "REJECTED",
+        error: reason,
+      };
+    }
+
     const sonarEval = await evaluateSonarPromotionGate({
       config: sonarConfig,
       baseSha: ctx.baseSha,
-      expectedHeadSha,
+      expectedHeadSha: candidateHeadSha,
       currentBaseSha: currentHeadSha,
     });
 
     if (sonarConfig !== null) {
-      const gatePassed = Boolean(inp.verified) && mainMatchesBase && sonarEval.promoted;
+      const bindingMatchesCandidate =
+        sonarEval.binding.headSha === candidateHeadSha &&
+        sonarEval.binding.analyzedSha === candidateHeadSha &&
+        Boolean(sonarEval.binding.analysisId) &&
+        candidateHeadSha !== ctx.baseSha;
+      const gatePassed = Boolean(inp.verified) && mainMatchesBase && sonarEval.promoted && bindingMatchesCandidate;
       if (!gatePassed) {
         const reasons = [
           ...(!inp.verified ? ["Candidate did not pass independent 4-gate Verifier."] : []),
           ...(!mainMatchesBase ? [`Base HEAD drifted (expected ${ctx.baseSha}, got ${currentHeadSha || "unknown"}).`] : []),
+          ...(!bindingMatchesCandidate ? ["Sonar binding does not match candidateHeadSha + analysisId."] : []),
           ...sonarEval.reasons,
         ];
         return {
           output: {
             ...inp,
+            stageExecuted: true,
+            stageStatus: "BLOCKED",
             qualityGate: "BLOCKED",
             mainMatchesBase,
+            sonarExecuted: true,
             sonarStatus: sonarEval.binding.gateStatus,
             sonarBinding: sonarEval.binding,
             sonarPromoted: false,
@@ -1697,8 +2056,11 @@ export async function executeItemThroughOmegaCrew(
       return {
         output: {
           ...inp,
+          stageExecuted: true,
+          stageStatus: "EXECUTED",
           qualityGate: "SONAR_OK",
           mainMatchesBase,
+          sonarExecuted: true,
           sonarStatus: sonarEval.binding.gateStatus,
           sonarBinding: sonarEval.binding,
           sonarPromoted: true,
@@ -1712,8 +2074,11 @@ export async function executeItemThroughOmegaCrew(
     return {
       output: {
         ...inp,
+        stageExecuted: false,
+        stageStatus: localGatePassed ? "PENDING" : "BLOCKED",
         qualityGate: localGatePassed ? "LOCAL_VERIFIED_PENDING_SONAR" : "BLOCKED",
         mainMatchesBase,
+        sonarExecuted: false,
         sonarStatus: sonarEval.status,
         sonarBinding: sonarEval.binding,
         sonarPromoted: false,
@@ -1726,26 +2091,106 @@ export async function executeItemThroughOmegaCrew(
   const handoverTool = makeStageTool("handover", null, "handover_bundle", async (inp, stepArtifactDir) => {
     maybePauseAtCrashHook(ctx.crashHook, "mid-work", "handover", itemRow.idx);
     const bundlePath = path.join(stepArtifactDir, "handover.json");
-    const branchLabel = String(inp.branchLabel ?? `candidate/${itemRow.targetKey}`);
+    const handoverRelPath = toPortableRelPosix(
+      ctx.repoDir,
+      bundlePath,
+      `.crucible-state/artifacts/${ctx.runId}/${itemRow.itemId}/handover/handover.json`
+    );
+
+    if (payload.kind === "oracle_slice") {
+      const sr = (inp.sliceResult as Record<string, unknown> | undefined) ?? {};
+      const handoverSummary = {
+        entryKind: "oracle_verification",
+        itemId: itemRow.itemId,
+        targetKey: itemRow.targetKey,
+        candidateBranch: null,
+        candidateHeadSha: null,
+        verified: Boolean(inp.verified),
+        qualityGate: String(inp.qualityGate ?? "ORACLE_VERIFIED_NO_DIFF"),
+        sonarPromoted: false,
+        diffHash: String(inp.diffHash ?? ""),
+        addedLines: 0,
+        deletedLines: 0,
+        streamsChecked: Number(sr.streamsChecked ?? 0),
+        invariantsChecked: Number(sr.invariantsChecked ?? 0),
+        oracleComparisons: Number(sr.oracleComparisons ?? 0),
+        anomaliesFound: Number(sr.anomaliesFound ?? 0),
+        digestHash: String(sr.digestHash ?? ""),
+        reproCommand: "npm test",
+        mergeCommand: null,
+        status: Boolean(inp.verified) ? "ORACLE_VERIFIED_NO_DIFF" : "ANOMALY",
+      };
+      writeReceiptAtomic(bundlePath, handoverSummary);
+      return {
+        output: {
+          ...inp,
+          stageExecuted: false,
+          stageStatus: "SKIPPED",
+          handover: handoverSummary,
+          handoverPath: handoverRelPath,
+        },
+      };
+    }
+
+    if (inp.patchSkipped === true || inp.isCodePatch === false) {
+      const handoverSummary = {
+        entryKind: "already_killed_scout",
+        itemId: itemRow.itemId,
+        targetKey: itemRow.targetKey,
+        candidateBranch: null,
+        candidateHeadSha: null,
+        verified: false,
+        qualityGate: String(inp.qualityGate ?? "SKIPPED_NO_PATCH"),
+        sonarPromoted: false,
+        diffHash: String(inp.diffHash ?? ""),
+        addedLines: 0,
+        deletedLines: 0,
+        reproCommand: "npm test",
+        mergeCommand: null,
+        status: "ALREADY_KILLED_BY_BASELINE",
+      };
+      writeReceiptAtomic(bundlePath, handoverSummary);
+      return {
+        output: {
+          ...inp,
+          stageExecuted: false,
+          stageStatus: "SKIPPED",
+          handover: handoverSummary,
+          handoverPath: handoverRelPath,
+        },
+      };
+    }
+
+    const candidateBranch = String(inp.candidateBranch ?? "");
+    const candidateHeadSha = String(inp.candidateHeadSha ?? "");
+    const qualityGate = String(inp.qualityGate ?? "LOCAL_VERIFIED_PENDING_SONAR");
+    const sonarPromoted = qualityGate === "SONAR_OK" && inp.sonarPromoted === true && candidateHeadSha.length > 0 && candidateHeadSha !== ctx.baseSha;
     const handoverSummary = {
+      entryKind: "code_patch",
       itemId: itemRow.itemId,
       targetKey: itemRow.targetKey,
-      branchLabel,
+      candidateBranch,
+      candidateHeadSha,
       verified: Boolean(inp.verified),
-      qualityGate: String(inp.qualityGate ?? "LOCAL_VERIFIED_PENDING_SONAR"),
+      qualityGate,
+      sonarPromoted,
       diffHash: String(inp.diffHash ?? ""),
+      unifiedDiff: String(inp.unifiedDiff ?? ""),
       addedLines: Number(inp.addedLines ?? 0),
       deletedLines: Number(inp.deletedLines ?? 0),
       reproCommand: "npm test",
-      mergeCommand: `git checkout -b ${branchLabel}`,
-      status: "READY_FOR_MORNING_REVIEW",
+      inspectCommand: `git diff main...${candidateBranch}`,
+      mergeCommand: sonarPromoted ? `git merge --no-ff ${candidateBranch}` : null,
+      status: sonarPromoted ? "PROMOTED_READY_TO_MERGE" : "LOCAL_VERIFIED_PENDING_SONAR",
     };
     writeReceiptAtomic(bundlePath, handoverSummary);
     return {
       output: {
         ...inp,
+        stageExecuted: sonarPromoted,
+        stageStatus: sonarPromoted ? "EXECUTED" : "PENDING",
         handover: handoverSummary,
-        handoverPath: bundlePath,
+        handoverPath: handoverRelPath,
       },
     };
   });
@@ -1857,16 +2302,41 @@ export async function executeItemThroughOmegaCrew(
 
 export function discoverRepresentativeJudgeSites(repoDir: string): {
   readonly allSites: readonly MutationSite[];
-  readonly scheduleCutoffSite: MutationSite;
+  readonly survivedJudgeSite: MutationSite;
   readonly secondSite: MutationSite;
+  readonly priorKilledSiteIds: readonly string[];
 } {
   const compilerOptions = loadProjectCompilerOptions(repoDir);
   const discovered = discoverMutationSites(repoDir, ["src/domain/schedule.ts"], compilerOptions, true);
-  const scheduleCutoffSite =
-    discovered.sites.find((s) => s.relPath === "src/domain/schedule.ts" && s.kind === "M1" && s.originalText === "<" && s.line >= 20 && s.line <= 35) ??
-    discovered.sites[0];
+  const srcLines = fs.readFileSync(path.join(repoDir, "src/domain/schedule.ts"), "utf8").split(/\r?\n/);
+
+  // Pick a site that genuinely survives the FULL default baseline test suite
+  // (minutesUntilCutoff subtraction inside the NO_USABLE_STOCK branch of evaluateWarehouseSchedule).
+  const noUsableLineIdx = srcLines.findIndex((l) => l.includes('status: "NO_USABLE_STOCK"'));
+  const survivedJudgeSite =
+    discovered.sites.find(
+      (s) =>
+        s.relPath === "src/domain/schedule.ts" &&
+        s.kind === "M4" &&
+        s.originalText === "-" &&
+        noUsableLineIdx !== -1 &&
+        s.line >= noUsableLineIdx &&
+        s.line <= noUsableLineIdx + 5
+    ) ?? discovered.sites[0];
+
+  // Confirmed baseline-killed site (isBeforeCutoffUtc < -> <=) passed to Gate 3 as priorKilledSiteIds.
+  const priorKilledSite = discovered.sites.find(
+    (s) => s.relPath === "src/domain/schedule.ts" && s.kind === "M1" && s.originalText === "<" && s.line >= 20 && s.line <= 35
+  );
   const secondSite =
-    discovered.sites.find((s) => s.siteId !== scheduleCutoffSite.siteId && s.relPath === "src/domain/schedule.ts") ??
-    discovered.sites[1];
-  return { allSites: discovered.sites, scheduleCutoffSite, secondSite };
+    discovered.sites.find(
+      (s) => s.siteId !== survivedJudgeSite.siteId && s.siteId !== priorKilledSite?.siteId && s.relPath === "src/domain/schedule.ts"
+    ) ?? discovered.sites[1];
+
+  return {
+    allSites: discovered.sites,
+    survivedJudgeSite,
+    secondSite,
+    priorKilledSiteIds: priorKilledSite ? [priorKilledSite.siteId] : [],
+  };
 }

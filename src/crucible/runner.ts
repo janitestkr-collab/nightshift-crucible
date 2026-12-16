@@ -24,6 +24,7 @@ import {
   buildOracleSliceSpecs,
   buildStaticCrucibleWorkflowDefinition,
   classifyMutationBatchWithOmega,
+  commitCandidateToLocalBranch,
   discoverRepresentativeJudgeSites,
   executeItemThroughOmegaCrew,
   invokeTirionIsolated,
@@ -92,30 +93,31 @@ function resolveStateAndDb(runId: string, stateDirOverride?: string): { stateDir
   return { stateDir, dbPath };
 }
 
-function buildJudgeQueue(repoDir: string, baseSha: string, itemCount: number): QueueItemSeed[] {
-  const { scheduleCutoffSite, secondSite } = discoverRepresentativeJudgeSites(repoDir);
+export function buildJudgeQueue(repoDir: string, baseSha: string, itemCount: number): QueueItemSeed[] {
+  const { survivedJudgeSite, secondSite, priorKilledSiteIds } = discoverRepresentativeJudgeSites(repoDir);
   const seeds: QueueItemSeed[] = [];
   const total = Math.max(1, Math.min(itemCount, 5));
 
-  // Item 0: real schedule cutoff site with legitimate boundary kill proof
-  const item0Id = computeItemId(baseSha, "mutation", scheduleCutoffSite.siteId, "judge-legit-0", CRUCIBLE_POLICY_HASH);
+  // Item 0: real site that genuinely survives the FULL default baseline test suite + real Gate 3 priorKilledSiteIds
+  const item0Id = computeItemId(baseSha, "mutation", survivedJudgeSite.siteId, "judge-legit-0", CRUCIBLE_POLICY_HASH);
   const payload0: ItemWorkflowPayload = {
     itemId: item0Id,
     itemIdx: 0,
     kind: "mutation",
-    site: scheduleCutoffSite,
+    site: survivedJudgeSite,
     candidateMode: "legit_kill",
+    priorKilledSiteIds,
   };
   seeds.push({
     itemId: item0Id,
     idx: 0,
     kind: "mutation",
-    targetKey: scheduleCutoffSite.siteId,
+    targetKey: survivedJudgeSite.siteId,
     payload: payload0 as unknown as Record<string, unknown>,
   });
 
   if (total >= 2) {
-    // Item 1: real mutation site with deliberately banned test patch -> proves genuine Verifier Gate 2 rejection
+    // Item 1: intentional Verifier Gate 2 rejection fixture (strictly isolated to judge harness, never in shift)
     const item1Id = computeItemId(baseSha, "mutation", secondSite.siteId, "judge-reject-1", CRUCIBLE_POLICY_HASH);
     const payload1: ItemWorkflowPayload = {
       itemId: item1Id,
@@ -123,6 +125,7 @@ function buildJudgeQueue(repoDir: string, baseSha: string, itemCount: number): Q
       kind: "mutation",
       site: secondSite,
       candidateMode: "adversarial_reject",
+      priorKilledSiteIds,
     };
     seeds.push({
       itemId: item1Id,
@@ -154,6 +157,89 @@ function buildJudgeQueue(repoDir: string, baseSha: string, itemCount: number): Q
   return seeds;
 }
 
+export interface BuildShiftQueueOptions {
+  readonly maxMutations?: number;
+  readonly oracleSliceCount?: number;
+  readonly streamsPerSlice?: number;
+  readonly maxTotalItems?: number;
+}
+
+/**
+ * Real autonomous shift queue completely decoupled from the deterministic judge harness.
+ * Builds from the FULL M1-M5 mutation pool across all src/domain + src/cli targets
+ * followed by disjoint 50k-stream cross-property oracle slices (zero cheat fixtures, zero 3-5 cap).
+ */
+export function buildShiftQueue(
+  repoDir: string,
+  baseSha: string,
+  opts?: BuildShiftQueueOptions
+): QueueItemSeed[] {
+  const compilerOptions = loadProjectCompilerOptions(repoDir);
+  const targetFiles = listDomainTargetFiles(repoDir);
+  const discovered = discoverMutationSites(repoDir, targetFiles, compilerOptions, true);
+
+  const mutationLimit =
+    opts?.maxMutations !== undefined && Number.isInteger(opts.maxMutations) && opts.maxMutations >= 0
+      ? Math.min(opts.maxMutations, discovered.sites.length)
+      : discovered.sites.length;
+  const selectedSites = discovered.sites.slice(0, mutationLimit);
+
+  const oracleSliceCount =
+    opts?.oracleSliceCount !== undefined && Number.isInteger(opts.oracleSliceCount) && opts.oracleSliceCount >= 0
+      ? opts.oracleSliceCount
+      : 60;
+  const streamsPerSlice =
+    opts?.streamsPerSlice !== undefined && Number.isInteger(opts.streamsPerSlice) && opts.streamsPerSlice > 0
+      ? opts.streamsPerSlice
+      : 50_000;
+  const oracleSpecs = buildOracleSliceSpecs(oracleSliceCount, streamsPerSlice, 20261217);
+
+  const seeds: QueueItemSeed[] = [];
+  let idx = 0;
+
+  for (const site of selectedSites) {
+    const itemId = computeItemId(baseSha, "mutation", site.siteId, "shift-m1m5", CRUCIBLE_POLICY_HASH);
+    const payload: ItemWorkflowPayload = {
+      itemId,
+      itemIdx: idx,
+      kind: "mutation",
+      site,
+      candidateMode: "tirion_live",
+    };
+    seeds.push({
+      itemId,
+      idx,
+      kind: "mutation",
+      targetKey: site.siteId,
+      payload: payload as unknown as Record<string, unknown>,
+    });
+    idx += 1;
+  }
+
+  for (const slice of oracleSpecs) {
+    const itemId = computeItemId(baseSha, "oracle_slice", slice.sliceId, String(slice.seed), CRUCIBLE_POLICY_HASH);
+    const payload: ItemWorkflowPayload = {
+      itemId,
+      itemIdx: idx,
+      kind: "oracle_slice",
+      oracleSlice: slice,
+    };
+    seeds.push({
+      itemId,
+      idx,
+      kind: "oracle_slice",
+      targetKey: slice.sliceId,
+      payload: payload as unknown as Record<string, unknown>,
+    });
+    idx += 1;
+  }
+
+  if (opts?.maxTotalItems !== undefined && Number.isInteger(opts.maxTotalItems) && opts.maxTotalItems > 0) {
+    return seeds.slice(0, opts.maxTotalItems);
+  }
+  return seeds;
+}
+
 async function runJudgeOrShift(mode: "judge" | "shift", argv: readonly string[]): Promise<void> {
   const runId = parseArgValue(argv, "--run-id");
   if (!runId || !/^[A-Za-z0-9._-]+$/.test(runId)) {
@@ -164,24 +250,29 @@ async function runJudgeOrShift(mode: "judge" | "shift", argv: readonly string[])
   const { stateDir, dbPath } = resolveStateAndDb(runId, stateDirArg);
   const tmpParentDir = resolveDefaultTmpDir();
   const jsonlPath = path.join(repoDir, "runs", `${runId}.jsonl`);
-  const itemCount = Number.parseInt(parseArgValue(argv, "--items") ?? parseArgValue(argv, "--max-items") ?? "3", 10);
 
   const baseSha = getRepoBaseSha(repoDir);
   const { workflowHash } = buildStaticCrucibleWorkflowDefinition();
-  const queue =
-    mode === "judge"
-      ? buildJudgeQueue(repoDir, baseSha, Number.isInteger(itemCount) ? itemCount : 3)
-      : (() => {
-          const baseQueue = buildJudgeQueue(repoDir, baseSha, Number.isInteger(itemCount) ? itemCount : 3);
-          return baseQueue.map((q, idx) =>
-            idx === 0
-              ? {
-                  ...q,
-                  payload: { ...q.payload, candidateMode: "tirion_live" },
-                }
-              : q
-          );
-        })();
+
+  let queue: QueueItemSeed[];
+  let maxTirionPatches: number | undefined;
+  if (mode === "judge") {
+    const itemCount = Number.parseInt(parseArgValue(argv, "--items") ?? parseArgValue(argv, "--max-items") ?? "3", 10);
+    queue = buildJudgeQueue(repoDir, baseSha, Number.isInteger(itemCount) ? itemCount : 3);
+  } else {
+    const maxMutationsRaw = parseArgValue(argv, "--max-mutations");
+    const oracleSlicesRaw = parseArgValue(argv, "--oracle-slices");
+    const streamsRaw = parseArgValue(argv, "--streams-per-slice");
+    const maxItemsRaw = parseArgValue(argv, "--max-items") ?? parseArgValue(argv, "--items");
+    const maxTirionRaw = parseArgValue(argv, "--max-tirion-patches");
+    maxTirionPatches = maxTirionRaw !== undefined ? Number.parseInt(maxTirionRaw, 10) : 24;
+    queue = buildShiftQueue(repoDir, baseSha, {
+      maxMutations: maxMutationsRaw !== undefined ? Number.parseInt(maxMutationsRaw, 10) : undefined,
+      oracleSliceCount: oracleSlicesRaw !== undefined ? Number.parseInt(oracleSlicesRaw, 10) : undefined,
+      streamsPerSlice: streamsRaw !== undefined ? Number.parseInt(streamsRaw, 10) : undefined,
+      maxTotalItems: maxItemsRaw !== undefined ? Number.parseInt(maxItemsRaw, 10) : undefined,
+    });
+  }
 
   const initialInput = {
     mode,
@@ -192,6 +283,8 @@ async function runJudgeOrShift(mode: "judge" | "shift", argv: readonly string[])
   const runStartMonoMs = performance.now();
   const ledger = new CrucibleLedger(dbPath);
   const crashHook = readCrashHookFromEnv();
+  const confirmedKilledSiteIds = new Set<string>();
+  let tirionPatchAttempts = 0;
 
   let acquiredEpoch = 0;
   try {
@@ -220,7 +313,7 @@ async function runJudgeOrShift(mode: "judge" | "shift", argv: readonly string[])
           mode,
           alreadyCompleted: true,
           newWorkExecuted: 0,
-          jsonlPath,
+          jsonlPath: `runs/${runId}.jsonl`,
         })
       );
       return;
@@ -258,6 +351,13 @@ async function runJudgeOrShift(mode: "judge" | "shift", argv: readonly string[])
           crashHook,
           useOllama: mode === "shift",
           useTirion: mode === "shift",
+          priorKilledSiteIds: Array.from(confirmedKilledSiteIds).slice(0, 3),
+          maxTirionPatches,
+          onConfirmedKilledSite: (siteId) => confirmedKilledSiteIds.add(siteId),
+          getTirionPatchAttempts: () => tirionPatchAttempts,
+          incrementTirionPatchAttempts: () => {
+            tirionPatchAttempts += 1;
+          },
         },
         item
       );
@@ -722,7 +822,6 @@ async function runCalibration(argv: readonly string[]): Promise<void> {
           allowedPaths: [task.relPath],
           maxDiffLines: 60,
           mutationSite: task.verifySite,
-          baselineTestFiles: ["test/domain-validation.test.ts"],
         };
         const verdict = verifyCandidate(repoDir, tmpParentDir, plan, tRes.changes);
         verifyElapsedMs = Math.round(performance.now() - vT0);
@@ -793,12 +892,28 @@ async function runCalibration(argv: readonly string[]): Promise<void> {
         });
 
         if (verifierAccepted) {
+          const committed = commitCandidateToLocalBranch({
+            repoDir,
+            tmpParentDir,
+            baseSha,
+            runId,
+            itemId,
+            targetKey: task.label,
+            changes: tRes.changes,
+          });
           commitCalUnit({
             itemId,
             step: "gate",
             effectKind: "gate_check",
             inputObj: { label: task.label, diffHash: tRes.diffHash },
-            outputObj: { qualityGate: "LOCAL_VERIFIED_PENDING_SONAR", verified: true },
+            outputObj: {
+              qualityGate: "LOCAL_VERIFIED_PENDING_SONAR",
+              verified: true,
+              sonarExecuted: false,
+              sonarPromoted: false,
+              candidateBranch: committed.candidateBranch,
+              candidateHeadSha: committed.candidateHeadSha,
+            },
             elapsedMs: 1,
             terminalStatus: "DONE",
             queueState: "ACTIVE",
@@ -810,16 +925,22 @@ async function runCalibration(argv: readonly string[]): Promise<void> {
             inputObj: { label: task.label, diffHash: tRes.diffHash },
             outputObj: {
               handover: {
+                entryKind: "code_patch",
                 itemId,
                 targetKey: task.label,
-                branchLabel: task.branchLabel,
+                candidateBranch: committed.candidateBranch,
+                candidateHeadSha: committed.candidateHeadSha,
                 verified: true,
                 qualityGate: "LOCAL_VERIFIED_PENDING_SONAR",
+                sonarPromoted: false,
                 diffHash: tRes.diffHash,
-                addedLines: tRes.changes.reduce((acc, c) => acc + (c.content ? c.content.split(/\r?\n/).length : 0), 0),
-                deletedLines: 0,
+                unifiedDiff: committed.unifiedDiff,
+                addedLines: committed.addedLines,
+                deletedLines: committed.deletedLines,
                 reproCommand: "npm test",
-                mergeCommand: `git checkout -b ${task.branchLabel}`,
+                inspectCommand: `git diff main...${committed.candidateBranch}`,
+                mergeCommand: null,
+                status: "LOCAL_VERIFIED_PENDING_SONAR",
               },
             },
             elapsedMs: 1,
@@ -979,11 +1100,17 @@ function runReport(argv: readonly string[]): void {
     JSON.stringify(
       {
         runId: model.runId,
-        outHtmlPath,
+        outHtmlPath: path.relative(repoDir, outHtmlPath).replaceAll("\\", "/"),
         totalEvents: model.totalEvents,
         verifiedCount: model.verifiedCount,
+        promotedCount: model.promotedCount,
+        oracleSlicesCount: model.oracleSlices.length,
         rejectedCount: model.rejectedCount,
         mutationScorePct: model.mutationScorePct,
+        activeWorkSec: Number(model.activeWorkSec.toFixed(3)),
+        downtimeSec: Number(model.downtimeSec.toFixed(3)),
+        processRestarts: model.processRestarts,
+        promptInteractions: model.promptInteractions,
         resumeCount: model.resumeCount,
         duplicateStartsAfterDone: model.duplicateStartsAfterDone,
       },

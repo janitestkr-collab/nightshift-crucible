@@ -71,3 +71,63 @@ test("mutator: summarizeCohort separates all 6 statuses and computes exact mutat
   assert.equal(summary.provenEquivalent, 1);
   assert.equal(summary.mutationScore, 0.75);
 });
+
+test("mutator: excludes impure call/assignment/update RHS in M2 and non-integer float expressions in M4", () => {
+  const rootDir = process.cwd();
+  const tmpParent = path.resolve(process.env.CRUCIBLE_TMP_DIR ?? os.tmpdir());
+  fs.mkdirSync(tmpParent, { recursive: true });
+  const tmpDir = fs.mkdtempSync(path.join(tmpParent, "crucible-mut-strict-"));
+  try {
+    const sampleFile = path.join(tmpDir, "strict.ts");
+    fs.writeFileSync(
+      sampleFile,
+      [
+        "let counter = 0;",
+        "function mutateAndCheck(): boolean { counter += 1; return counter > 0; }",
+        "export function m2Strict(a: boolean, b: boolean): boolean {",
+        "  let flag = false;",
+        "  let n = 0;",
+        "  const impureCall = a && mutateAndCheck();", // excluded M2 (call RHS)
+        "  const impureAssign = a && (flag = true);", // excluded M2 (assignment RHS)
+        "  const impureUpdate = a && (++n > 0);", // excluded M2 (update RHS)
+        "  const pureBool = a && b;", // valid M2
+        "  return pureBool && flag && impureCall && impureAssign && impureUpdate;", // valid M2 chain (pure identifiers)
+        "}",
+        "export function m4Strict(a: number, b: number): number {",
+        "  const floatLit = a + 0.5;", // excluded M4 (float literal)
+        "  const floatConst = 1.25;",
+        "  const floatVar = floatConst + b;", // excluded M4 (const float type)
+        "  let floatLet = 0.75;",
+        "  const floatLetAdd = floatLet - b;", // excluded M4 (let float initializer)
+        "  const divExpr = (a / 2) + 1;", // excluded M4 (division float)
+        "  const piExpr = Math.PI + a;", // excluded M4 (Math.PI float)
+        "  const sqrtExpr = Math.sqrt(a) + 1;", // excluded M4 (Math.sqrt float)
+        "  const intExpr = a + b;", // valid M4
+        "  const floorExpr = Math.floor(a / 2) + 1;", // valid M4 (Math.floor yields integer)
+        "  return intExpr + floorExpr + floatLit + floatVar + floatLetAdd + divExpr + piExpr + sqrtExpr;", // skip check below by line
+        "}",
+      ].join("\n"),
+      "utf8"
+    );
+    const cOpts = loadProjectCompilerOptions(rootDir);
+    const res = discoverMutationSites(tmpDir, ["strict.ts"], cOpts, true);
+
+    const m2Lines = res.sites.filter((s) => s.kind === "M2").map((s) => s.line);
+    assert.ok(!m2Lines.includes(6), "Impure function call RHS must be excluded from M2");
+    assert.ok(!m2Lines.includes(7), "Assignment RHS must be excluded from M2");
+    assert.ok(!m2Lines.includes(8), "Update (++n) RHS must be excluded from M2");
+    assert.ok(m2Lines.includes(9), "Pure boolean a && b must be included in M2");
+
+    const m4Lines = res.sites.filter((s) => s.kind === "M4").map((s) => s.line);
+    assert.ok(!m4Lines.includes(13), "Float literal (a + 0.5) must be excluded from M4");
+    assert.ok(!m4Lines.includes(15), "Const float variable must be excluded from M4");
+    assert.ok(!m4Lines.includes(17), "Let float variable must be excluded from M4");
+    assert.ok(!m4Lines.includes(18), "Division expression ((a / 2) + 1) must be excluded from M4");
+    assert.ok(!m4Lines.includes(19), "Math.PI addition must be excluded from M4");
+    assert.ok(!m4Lines.includes(20), "Math.sqrt addition must be excluded from M4");
+    assert.ok(m4Lines.includes(21), "Pure integer a + b must be included in M4");
+    assert.ok(m4Lines.includes(22), "Math.floor(a / 2) + 1 must be included in M4");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -1,18 +1,35 @@
 import fs from "node:fs";
 import path from "node:path";
-import { type LedgerEvent } from "./ledger.js";
+import { type CrucibleStep, type LedgerEvent } from "./ledger.js";
+
+export type StageVisualState = "DONE" | "PENDING" | "SKIPPED" | "BLOCKED";
 
 export interface MorningCandidateRow {
   readonly itemId: string;
-  readonly branchLabel: string;
+  readonly candidateBranch: string;
+  readonly candidateHeadSha: string;
   readonly targetKey: string;
   readonly addedLines: number;
   readonly deletedLines: number;
   readonly diffHash: string;
-  readonly mergeCommand: string;
+  readonly unifiedDiff: string;
+  readonly mergeCommand: string | null;
+  readonly inspectCommand: string;
   readonly reproCommand: string;
   readonly qualityGate: string;
+  readonly sonarPromoted: boolean;
   readonly detail: string;
+}
+
+export interface MorningOracleSliceRow {
+  readonly itemId: string;
+  readonly sliceId: string;
+  readonly streamsChecked: number;
+  readonly invariantsChecked: number;
+  readonly oracleComparisons: number;
+  readonly anomaliesFound: number;
+  readonly digestHash: string;
+  readonly status: string;
 }
 
 export interface AutopsyEntry {
@@ -29,9 +46,15 @@ export interface MorningReportModel {
   readonly baseSha: string;
   readonly startUtc: string;
   readonly endUtc: string;
+  readonly wallSpanSec: number;
+  readonly activeWorkSec: number;
+  readonly downtimeSec: number;
   readonly durationLabel: string;
+  readonly activeWorkLabel: string;
+  readonly downtimeLabel: string;
   readonly totalElapsedSec: number;
-  readonly humanInputs: number;
+  readonly promptInteractions: number;
+  readonly processRestarts: number;
   readonly mutationsEvaluated: number;
   readonly mutationsKilled: number;
   readonly mutationsSurvived: number;
@@ -42,7 +65,11 @@ export interface MorningReportModel {
   readonly oracleAnomalies: number;
   readonly tirionAttempts: number;
   readonly tirionSucceeded: number;
+  readonly sonarExecutedCount: number;
+  readonly sonarPromotedCount: number;
   readonly verifiedCount: number;
+  readonly promotedCount: number;
+  readonly pendingSonarCount: number;
   readonly rejectedCount: number;
   readonly resumeCount: number;
   readonly duplicateStartsAfterDone: number;
@@ -50,8 +77,10 @@ export interface MorningReportModel {
   readonly resumeTraceLabel: string;
   readonly gateBadgeText: string;
   readonly gateBadgeTone: "pass" | "pending" | "blocked";
+  readonly stageStates: Readonly<Record<CrucibleStep, StageVisualState>>;
   readonly completedStages: ReadonlySet<string>;
   readonly candidates: readonly MorningCandidateRow[];
+  readonly oracleSlices: readonly MorningOracleSliceRow[];
   readonly autopsies: readonly AutopsyEntry[];
   readonly totalEvents: number;
   readonly jsonlRelPath: string;
@@ -67,8 +96,10 @@ function escapeHtml(raw: string): string {
 }
 
 function sanitizePublicText(raw: string): string {
-  // Never leak local Windows drive paths into public HTML reports.
-  return raw.replace(/[A-Za-z]:\\[^\s"'<>]+/g, "<local-workspace>");
+  // Never leak local filesystem paths into public HTML reports.
+  return raw
+    .replace(/[A-Za-z]:\\[^\s"'<>]+/g, "<local-workspace>")
+    .replace(/(^|[^A-Za-z0-9_:/])[A-Za-z]:\/(?!\/)[^\s"'<>]+/g, "$1<local-workspace>");
 }
 
 function summarizeAutopsyReason(raw: string): string {
@@ -121,6 +152,52 @@ export function parseJsonlEventsFile(jsonlPath: string): LedgerEvent[] {
   return events.sort((a, b) => a.seq - b.seq);
 }
 
+function computeActiveAndDowntimeSeconds(events: readonly LedgerEvent[], wallSpanSec: number): {
+  readonly activeWorkSec: number;
+  readonly downtimeSec: number;
+} {
+  if (events.length === 0) {
+    return { activeWorkSec: 0, downtimeSec: 0 };
+  }
+  const byEpoch = new Map<number, { maxMono: number; firstMs: number; lastMs: number; stepMs: number }>();
+  for (const ev of events) {
+    const epoch = Number(ev.epoch ?? 1);
+    const ts = Date.parse(ev.utc);
+    const mono = Math.max(0, Number(ev.monoElapsedS ?? 0));
+    const cur = byEpoch.get(epoch);
+    const addStepMs =
+      ev.phase === "DONE" || ev.phase === "REJECTED" || ev.phase === "QUARANTINED"
+        ? Math.max(0, Number(ev.elapsedMs ?? 0))
+        : 0;
+    if (!cur) {
+      byEpoch.set(epoch, {
+        maxMono: mono,
+        firstMs: Number.isFinite(ts) ? ts : 0,
+        lastMs: Number.isFinite(ts) ? ts : 0,
+        stepMs: addStepMs,
+      });
+    } else {
+      cur.maxMono = Math.max(cur.maxMono, mono);
+      if (Number.isFinite(ts)) {
+        cur.firstMs = cur.firstMs === 0 ? ts : Math.min(cur.firstMs, ts);
+        cur.lastMs = Math.max(cur.lastMs, ts);
+      }
+      cur.stepMs += addStepMs;
+    }
+  }
+
+  let summedActive = 0;
+  for (const stats of byEpoch.values()) {
+    const epochUtcSpan = stats.lastMs >= stats.firstMs ? (stats.lastMs - stats.firstMs) / 1000 : 0;
+    const epochActive = Math.max(stats.maxMono, epochUtcSpan, stats.stepMs / 1000);
+    summedActive += epochActive;
+  }
+
+  const activeWorkSec = wallSpanSec > 0 ? Math.min(wallSpanSec, summedActive) : summedActive;
+  const downtimeSec = Math.max(0, wallSpanSec - activeWorkSec);
+  return { activeWorkSec, downtimeSec };
+}
+
 export function buildMorningReportModel(
   events: readonly LedgerEvent[],
   jsonlRelPath: string
@@ -133,16 +210,15 @@ export function buildMorningReportModel(
 
   const startMs = Date.parse(startUtc);
   const endMs = Date.parse(endUtc);
-  const wallSec = Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs ? (endMs - startMs) / 1000 : 0;
-  const maxMono = events.reduce((m, e) => Math.max(m, Number(e.monoElapsedS ?? 0)), 0);
-  const totalElapsedSec = Math.max(wallSec, maxMono);
+  const wallSpanSec = Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs ? (endMs - startMs) / 1000 : 0;
+  const { activeWorkSec, downtimeSec } = computeActiveAndDowntimeSeconds(events, wallSpanSec);
 
   const runStart = events.find((e) => e.phase === "RUN_START");
   const mode = typeof runStart?.result?.mode === "string" ? runStart.result.mode : "shift";
   const baseSha = typeof runStart?.result?.baseSha === "string" ? runStart.result.baseSha.slice(0, 7) : "HEAD";
 
-  let humanInputs = 0;
-  let resumeCount = 0;
+  let promptInteractions = 0;
+  let processRestarts = 0;
   let lastResumeUtc: string | null = null;
   let resumedStepIndex: number | null = null;
 
@@ -158,9 +234,15 @@ export function buildMorningReportModel(
   let oracleAnomalies = 0;
   let tirionAttempts = 0;
   let tirionSucceeded = 0;
+  let sonarExecutedCount = 0;
+  let sonarPromotedCount = 0;
 
-  const completedStages = new Set<string>();
+  let scoutExecuted = false;
+  let planExecuted = false;
+  let verifyExecuted = false;
+
   const candidatesByItem = new Map<string, MorningCandidateRow>();
+  const oracleByItem = new Map<string, MorningOracleSliceRow>();
   const autopsies: AutopsyEntry[] = [];
   const seenAutopsyKey = new Set<string>();
 
@@ -174,9 +256,9 @@ export function buildMorningReportModel(
   };
 
   for (const ev of events) {
-    if (ev.humanIntervention) humanInputs += 1;
+    if (ev.humanIntervention) promptInteractions += 1;
     if (ev.phase === "RUN_RESUME") {
-      resumeCount += 1;
+      processRestarts += 1;
       lastResumeUtc = ev.utc;
     }
 
@@ -188,19 +270,15 @@ export function buildMorningReportModel(
       }
     }
 
-    if ((ev.phase === "REUSED_RECEIVED" || ev.phase === "START") && resumeCount > 0 && resumedStepIndex === null) {
+    if ((ev.phase === "REUSED_RECEIVED" || ev.phase === "START") && processRestarts > 0 && resumedStepIndex === null) {
       const idx = stageMap[ev.role];
       if (idx !== undefined) resumedStepIndex = idx;
     }
 
-    if (ev.phase === "DONE" && stageMap[ev.role] !== undefined) {
-      completedStages.add(ev.role);
-    }
-
     const r = ev.result ?? {};
 
-    // Calibration / shift telemetry aggregation strictly from real DONE/REJECTED/QUARANTINED events
     if (ev.phase === "DONE" && ev.role === "scout") {
+      scoutExecuted = true;
       if (r.kind === "mutation" && typeof r.scoutStatus === "string") {
         mutationsEvaluated += 1;
         if (r.scoutStatus === "killed") mutationsKilled += 1;
@@ -209,12 +287,29 @@ export function buildMorningReportModel(
         const sr = r.sliceResult as Record<string, unknown>;
         oracleStreamsChecked += Number(sr.streamsChecked ?? 0);
         oracleAnomalies += Number(sr.anomaliesFound ?? 0);
+        if (ev.itemId) {
+          oracleByItem.set(ev.itemId, {
+            itemId: ev.itemId,
+            sliceId: String(sr.sliceId ?? ev.itemId.slice(0, 8)),
+            streamsChecked: Number(sr.streamsChecked ?? 0),
+            invariantsChecked: Number(sr.invariantsChecked ?? 0),
+            oracleComparisons: Number(sr.oracleComparisons ?? 0),
+            anomaliesFound: Number(sr.anomaliesFound ?? 0),
+            digestHash: String(sr.digestHash ?? "").slice(0, 12),
+            status: Number(sr.anomaliesFound ?? 0) === 0 ? "ORACLE_VERIFIED_NO_DIFF" : "ANOMALY",
+          });
+        }
       }
     }
 
-    if ((ev.phase === "DONE" || ev.phase === "REJECTED") && ev.role === "plan" && r.batchClassification === true) {
-      omegaBatchesTotal += 1;
-      if (r.ok === true) omegaBatchesPassed += 1;
+    if ((ev.phase === "DONE" || ev.phase === "REJECTED") && ev.role === "plan") {
+      if (r.stageStatus !== "SKIPPED" && r.stageExecuted !== false && r.skippedAfterHalt !== true) {
+        planExecuted = true;
+      }
+      if (r.batchClassification === true || r.omegaTriaged === true) {
+        omegaBatchesTotal += 1;
+        if (r.ok === true || r.omegaTriageOk === true) omegaBatchesPassed += 1;
+      }
     }
 
     if ((ev.phase === "DONE" || ev.phase === "REJECTED" || ev.phase === "QUARANTINED") && ev.role === "patch") {
@@ -224,26 +319,69 @@ export function buildMorningReportModel(
       }
     }
 
+    if ((ev.phase === "DONE" || ev.phase === "REJECTED") && ev.role === "verify") {
+      if (r.stageStatus !== "SKIPPED" && r.skippedAfterHalt !== true) {
+        verifyExecuted = true;
+      }
+    }
+
+    if ((ev.phase === "DONE" || ev.phase === "REJECTED") && ev.role === "gate") {
+      if (r.sonarExecuted === true) {
+        sonarExecutedCount += 1;
+        if (r.sonarPromoted === true && r.qualityGate === "SONAR_OK") {
+          sonarPromotedCount += 1;
+        }
+      }
+    }
+
     if (ev.phase === "DONE" && ev.role === "handover" && r.handover && typeof r.handover === "object") {
       const h = r.handover as Record<string, unknown>;
-      if (h.verified === true && ev.itemId) {
-        candidatesByItem.set(ev.itemId, {
+      const entryKind = String(h.entryKind ?? (Number(h.addedLines ?? 0) + Number(h.deletedLines ?? 0) > 0 ? "code_patch" : "oracle_verification"));
+      if (entryKind === "code_patch" && h.verified === true && ev.itemId) {
+        const candidateBranch = sanitizePublicText(String(h.candidateBranch ?? h.branchLabel ?? ""));
+        const candidateHeadSha = String(h.candidateHeadSha ?? "");
+        const addedLines = Number(h.addedLines ?? 0);
+        const deletedLines = Number(h.deletedLines ?? 0);
+        if (candidateBranch.length > 0 && candidateHeadSha.length > 0 && addedLines + deletedLines > 0) {
+          const qualityGate = String(h.qualityGate ?? "LOCAL_VERIFIED_PENDING_SONAR");
+          const sonarPromoted = qualityGate === "SONAR_OK" && h.sonarPromoted === true;
+          const mergeCommand =
+            sonarPromoted && typeof h.mergeCommand === "string" && h.mergeCommand.startsWith("git merge --no-ff ")
+              ? sanitizePublicText(h.mergeCommand)
+              : sonarPromoted
+                ? `git merge --no-ff ${candidateBranch}`
+                : null;
+          candidatesByItem.set(ev.itemId, {
+            itemId: ev.itemId,
+            candidateBranch,
+            candidateHeadSha,
+            targetKey: sanitizePublicText(String(h.targetKey ?? ev.itemId.slice(0, 8))),
+            addedLines,
+            deletedLines,
+            diffHash: String(h.diffHash ?? ev.outputHash ?? "").slice(0, 12),
+            unifiedDiff: sanitizePublicText(String(h.unifiedDiff ?? "")),
+            mergeCommand,
+            inspectCommand: sanitizePublicText(String(h.inspectCommand ?? `git diff main...${candidateBranch}`)),
+            reproCommand: sanitizePublicText(String(h.reproCommand ?? "npm test")),
+            qualityGate,
+            sonarPromoted,
+            detail: sanitizePublicText(
+              typeof r.triageRationale === "string"
+                ? r.triageRationale
+                : `Verified candidate patch on ${candidateBranch}`
+            ),
+          });
+        }
+      } else if (entryKind === "oracle_verification" && ev.itemId && !oracleByItem.has(ev.itemId)) {
+        oracleByItem.set(ev.itemId, {
           itemId: ev.itemId,
-          branchLabel: sanitizePublicText(String(h.branchLabel ?? `candidate/${ev.itemId.slice(0, 8)}`)),
-          targetKey: sanitizePublicText(String(h.targetKey ?? ev.itemId.slice(0, 8))),
-          addedLines: Number(h.addedLines ?? 0),
-          deletedLines: Number(h.deletedLines ?? 0),
-          diffHash: String(h.diffHash ?? ev.outputHash ?? "").slice(0, 12),
-          mergeCommand: sanitizePublicText(String(h.mergeCommand ?? `git checkout -b candidate/${ev.itemId.slice(0, 8)}`)),
-          reproCommand: sanitizePublicText(String(h.reproCommand ?? "npm test")),
-          qualityGate: String(h.qualityGate ?? "LOCAL_VERIFIED_PENDING_SONAR"),
-          detail: sanitizePublicText(
-            typeof r.triageRationale === "string"
-              ? r.triageRationale
-              : typeof r.kind === "string"
-                ? `Verified ${r.kind} artifact (${String(h.targetKey ?? "")})`
-                : "Verified isolated candidate"
-          ),
+          sliceId: sanitizePublicText(String(h.targetKey ?? ev.itemId.slice(0, 8))),
+          streamsChecked: Number(h.streamsChecked ?? 0),
+          invariantsChecked: Number(h.invariantsChecked ?? 0),
+          oracleComparisons: Number(h.oracleComparisons ?? 0),
+          anomaliesFound: Number(h.anomaliesFound ?? 0),
+          digestHash: String(h.digestHash ?? "").slice(0, 12),
+          status: String(h.status ?? "ORACLE_VERIFIED_NO_DIFF"),
         });
       }
     }
@@ -276,23 +414,44 @@ export function buildMorningReportModel(
   const mutationScorePct = denom > 0 ? `${((mutationsKilled / denom) * 100).toFixed(1)}%` : "0.0%";
 
   const candidates = Array.from(candidatesByItem.values());
+  const oracleSlices = Array.from(oracleByItem.values());
   const verifiedCount = candidates.length;
+  const promotedCount = candidates.filter((c) => c.sonarPromoted).length;
+  const pendingSonarCount = candidates.filter((c) => !c.sonarPromoted).length;
   const rejectedCount = autopsies.length;
 
-  let gateBadgeText = "Local Verification: PENDING";
+  const stageStates: Record<CrucibleStep, StageVisualState> = {
+    scout: scoutExecuted ? "DONE" : "PENDING",
+    plan: planExecuted ? "DONE" : "SKIPPED",
+    patch: tirionAttempts > 0 ? (tirionSucceeded > 0 ? "DONE" : "BLOCKED") : "SKIPPED",
+    verify: verifyExecuted ? "DONE" : "PENDING",
+    gate: sonarExecutedCount > 0 ? (sonarPromotedCount > 0 ? "DONE" : "BLOCKED") : "PENDING",
+    handover: promotedCount > 0 ? "DONE" : "PENDING",
+  };
+
+  const completedStages = new Set<string>(
+    (Object.entries(stageStates) as Array<[CrucibleStep, StageVisualState]>)
+      .filter(([, st]) => st === "DONE")
+      .map(([name]) => name)
+  );
+
+  let gateBadgeText = "Sonar Gate: PENDING";
   let gateBadgeTone: "pass" | "pending" | "blocked" = "pending";
-  if (oracleAnomalies > 0 || duplicateStartsAfterDone > 0) {
+  if (oracleAnomalies > 0 || duplicateStartsAfterDone > 0 || (sonarExecutedCount > 0 && sonarPromotedCount === 0)) {
     gateBadgeText = "Quality Gate: BLOCKED";
     gateBadgeTone = "blocked";
-  } else if (verifiedCount > 0 || mutationsEvaluated > 0 || oracleStreamsChecked > 0) {
-    gateBadgeText = "Local Quality Gate: VERIFIED";
+  } else if (promotedCount > 0) {
+    gateBadgeText = "Sonar Quality Gate: OK";
     gateBadgeTone = "pass";
+  } else if (verifiedCount > 0 || oracleSlices.length > 0 || mutationsEvaluated > 0) {
+    gateBadgeText = "Local Verified · Sonar PENDING";
+    gateBadgeTone = "pending";
   }
 
   const resumeTraceLabel =
-    resumeCount > 0
-      ? `${lastResumeUtc ? formatUtcClock(lastResumeUtc) : "UTC"} Resumed Step ${resumedStepIndex ?? 4}/6 (${duplicateStartsAfterDone} repeated)`
-      : `Continuous WAL Run · 0 kills · ${duplicateStartsAfterDone} dupes`;
+    processRestarts > 0
+      ? `${lastResumeUtc ? formatUtcClock(lastResumeUtc) : "UTC"} Resumed Step ${resumedStepIndex ?? 4}/6 (${processRestarts} ${processRestarts === 1 ? "restart" : "restarts"}, ${duplicateStartsAfterDone} repeated)`
+      : `Single-Epoch WAL Run · 0 restarts · ${duplicateStartsAfterDone} dupes`;
 
   return {
     runId,
@@ -301,9 +460,15 @@ export function buildMorningReportModel(
     baseSha,
     startUtc,
     endUtc,
-    durationLabel: formatDuration(totalElapsedSec),
-    totalElapsedSec,
-    humanInputs,
+    wallSpanSec,
+    activeWorkSec,
+    downtimeSec,
+    durationLabel: formatDuration(wallSpanSec),
+    activeWorkLabel: formatDuration(activeWorkSec),
+    downtimeLabel: formatDuration(downtimeSec),
+    totalElapsedSec: activeWorkSec,
+    promptInteractions,
+    processRestarts,
     mutationsEvaluated,
     mutationsKilled,
     mutationsSurvived,
@@ -314,16 +479,22 @@ export function buildMorningReportModel(
     oracleAnomalies,
     tirionAttempts,
     tirionSucceeded,
+    sonarExecutedCount,
+    sonarPromotedCount,
     verifiedCount,
+    promotedCount,
+    pendingSonarCount,
     rejectedCount,
-    resumeCount,
+    resumeCount: processRestarts,
     duplicateStartsAfterDone,
     resumedStepIndex,
     resumeTraceLabel,
     gateBadgeText,
     gateBadgeTone,
+    stageStates,
     completedStages,
     candidates,
+    oracleSlices,
     autopsies,
     totalEvents: events.length,
     jsonlRelPath: sanitizePublicText(jsonlRelPath),
@@ -331,7 +502,7 @@ export function buildMorningReportModel(
 }
 
 export function renderMorningReportHtml(model: MorningReportModel): string {
-  const stages = [
+  const stages: ReadonlyArray<{ readonly id: CrucibleStep; readonly num: number; readonly label: string }> = [
     { id: "scout", num: 1, label: "Scout" },
     { id: "plan", num: 2, label: "Plan" },
     { id: "patch", num: 3, label: "Tirion Fix" },
@@ -345,33 +516,62 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
       ? "pill pill--pass"
       : model.gateBadgeTone === "blocked"
         ? "pill pill--fail"
-        : "pill pill--neutral";
+        : "pill pill--pending";
 
   const candidateRowsHtml =
     model.candidates.length === 0
-      ? `<div class="empty-row">0 verified candidates queued for approval in this run.</div>`
+      ? `<div class="empty-row">0 applicable code or test patches queued in this run.</div>`
       : model.candidates
-          .map(
-            (c) => `
+          .map((c) => {
+            const actionHtml =
+              c.sonarPromoted && c.mergeCommand
+                ? `<span class="status-dot status-dot--pass" aria-label="Sonar OK"></span>
+                   <button type="button" class="btn-outline btn-copy" data-copy="${escapeHtml(c.mergeCommand)}">Copy git merge --no-ff</button>`
+                : `<span class="badge-inline badge-inline--pending">Pending Sonar</span>
+                   <button type="button" class="btn-outline btn-copy" data-copy="${escapeHtml(c.inspectCommand)}">Copy git diff</button>`;
+            const diffBlock = c.unifiedDiff
+              ? `<pre class="diff-preview">${escapeHtml(c.unifiedDiff)}</pre>`
+              : "";
+            return `
           <div class="queue-row">
             <div class="queue-row__main">
-              <code class="branch-name">${escapeHtml(c.branchLabel)}</code>
+              <code class="branch-name">${escapeHtml(c.candidateBranch)}</code>
+              <span class="branch-meta">commit <code>${escapeHtml(c.candidateHeadSha.slice(0, 7))}</code> · ${escapeHtml(c.qualityGate)}</span>
               <details class="row-details">
-                <summary>Diff &amp; repro</summary>
+                <summary>Unified diff &amp; repro</summary>
                 <div class="row-details__body">
                   <span>Target: <code>${escapeHtml(c.targetKey)}</code></span>
+                  <span>Head SHA: <code>${escapeHtml(c.candidateHeadSha.slice(0, 12))}</code></span>
                   <span>Diff SHA: <code>${escapeHtml(c.diffHash || "n/a")}</code></span>
-                  <span>Gate: <code>${escapeHtml(c.qualityGate)}</code></span>
                   <span>Repro: <code>${escapeHtml(c.reproCommand)}</code></span>
                   <span>${escapeHtml(c.detail)}</span>
+                  ${diffBlock}
                 </div>
               </details>
             </div>
             <div class="queue-row__actions">
               <span class="delta delta--add">+${c.addedLines}</span>
               <span class="delta delta--del">-${c.deletedLines}</span>
-              <span class="status-dot status-dot--pass" aria-label="Verified"></span>
-              <button type="button" class="btn-outline btn-copy" data-copy="${escapeHtml(c.mergeCommand)}">Copy git merge</button>
+              ${actionHtml}
+            </div>
+          </div>`;
+          })
+          .join("");
+
+  const oracleRowsHtml =
+    model.oracleSlices.length === 0
+      ? `<div class="empty-row">0 zero-diff oracle verification slices recorded in this run.</div>`
+      : model.oracleSlices
+          .map(
+            (o) => `
+          <div class="oracle-row">
+            <div class="oracle-row__main">
+              <code class="branch-name">${escapeHtml(o.sliceId)}</code>
+              <span class="branch-meta">${o.streamsChecked.toLocaleString("en-US")} streams · ${o.invariantsChecked.toLocaleString("en-US")} invariants · digest <code>${escapeHtml(o.digestHash || "n/a")}</code></span>
+            </div>
+            <div class="queue-row__actions">
+              <span class="badge-inline badge-inline--neutral">0 diff</span>
+              <span class="badge-inline ${o.anomaliesFound === 0 ? "badge-inline--pass" : "badge-inline--fail"}">${o.anomaliesFound} anomalies</span>
             </div>
           </div>`
           )
@@ -395,31 +595,32 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
 
   const stepperHtml = stages
     .map((st, idx) => {
-      const done = model.completedStages.has(st.id);
-      const isResumeTarget = model.resumeCount > 0 ? (model.resumedStepIndex ?? 4) === st.num : st.num === 4;
-      const checkSvg = done
-        ? `<svg class="step-icon step-icon--done" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3.5 8.5L6.5 11.5L12.5 4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`
-        : `<svg class="step-icon step-icon--idle" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="4" stroke="currentColor" stroke-width="1.5"/></svg>`;
+      const state = model.stageStates[st.id];
+      const isResumeTarget = model.processRestarts > 0 ? (model.resumedStepIndex ?? 4) === st.num : st.num === 4;
+      const iconSvg =
+        state === "DONE"
+          ? `<svg class="step-icon step-icon--done" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3.5 8.5L6.5 11.5L12.5 4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`
+          : state === "BLOCKED"
+            ? `<svg class="step-icon step-icon--blocked" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4.5 4.5L11.5 11.5M11.5 4.5L4.5 11.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`
+            : state === "SKIPPED"
+              ? `<svg class="step-icon step-icon--skipped" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4 8H12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>`
+              : `<svg class="step-icon step-icon--pending" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="4" stroke="currentColor" stroke-width="1.5"/></svg>`;
+      const stateText =
+        state === "DONE" ? "DONE" : state === "BLOCKED" ? "BLOCKED" : state === "SKIPPED" ? "SKIPPED" : "PENDING";
       const arrow =
         idx < stages.length - 1
           ? `<span class="step-arrow" aria-hidden="true">&#8594;</span>`
           : "";
       return `
-        <div class="step-item${isResumeTarget ? " step-item--anchor" : ""}" data-step="${st.num}">
-          <span class="step-label">${checkSvg}<span>${st.num}. ${escapeHtml(st.label)}</span></span>
+        <div class="step-item${isResumeTarget ? " step-item--anchor" : ""}" data-step="${st.num}" data-state="${state}">
+          <span class="step-label">${iconSvg}<span>${st.num}. ${escapeHtml(st.label)}</span></span>
+          <span class="step-state step-state--${state.toLowerCase()}">${stateText}</span>
         </div>${arrow}`;
     })
     .join("");
 
-  const traceToneClass = model.resumeCount > 0 ? "trace-pill trace-pill--crimson" : "trace-pill trace-pill--neutral";
-  const kpi3Value =
-    model.oracleStreamsChecked > 0
-      ? `${model.oracleAnomalies} / ${model.oracleStreamsChecked.toLocaleString("en-US")}`
-      : `${model.verifiedCount} / ${model.verifiedCount + model.rejectedCount}`;
-  const kpi3Sub =
-    model.oracleStreamsChecked > 0
-      ? `Oracle anomalies · ${model.omegaBatchesPassed}/${model.omegaBatchesTotal} Omega batches`
-      : `Verified queue · ${model.rejectedCount} rolled back`;
+  const traceToneClass = model.processRestarts > 0 ? "trace-pill trace-pill--crimson" : "trace-pill trace-pill--neutral";
+  const queueMetaLabel = `${model.promotedCount} merge-ready · ${model.pendingSonarCount} pending Sonar`;
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -439,6 +640,9 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
       --emerald: #059669;
       --emerald-tint: #ECFDF5;
       --emerald-border: #A7F3D0;
+      --amber: #B45309;
+      --amber-tint: #FFFBEB;
+      --amber-border: #FDE68A;
       --crimson: #B91C1C;
       --crimson-tint: #FEF2F2;
       --crimson-border: #FECACA;
@@ -489,9 +693,6 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
       margin: 6px 0 0;
       font-size: 13.5px;
       color: var(--ink-secondary);
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
       max-width: 100%;
     }
 
@@ -523,16 +724,16 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
       color: var(--emerald);
     }
 
+    .pill--pending {
+      background: var(--amber-tint);
+      border-color: var(--amber-border);
+      color: var(--amber);
+    }
+
     .pill--fail {
       background: var(--crimson-tint);
       border-color: var(--crimson-border);
       color: var(--crimson);
-    }
-
-    .pill--neutral {
-      background: var(--bg-card);
-      border-color: var(--hairline);
-      color: var(--ink-secondary);
     }
 
     .pill__dot {
@@ -637,6 +838,7 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
       gap: 12px;
       padding: 18px 22px;
       border-bottom: 1px solid var(--hairline-soft);
+      flex-wrap: wrap;
     }
 
     .panel__title {
@@ -660,7 +862,8 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
       padding: 0 22px;
     }
 
-    .queue-row {
+    .queue-row,
+    .oracle-row {
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -669,11 +872,13 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
       border-bottom: 1px solid var(--hairline-soft);
     }
 
-    .queue-row:last-child {
+    .queue-row:last-child,
+    .oracle-row:last-child {
       border-bottom: none;
     }
 
-    .queue-row__main {
+    .queue-row__main,
+    .oracle-row__main {
       min-width: 0;
       flex: 1 1 auto;
     }
@@ -686,8 +891,22 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
       overflow-wrap: anywhere;
     }
 
+    .branch-meta {
+      display: block;
+      margin-top: 2px;
+      font-size: 12px;
+      color: var(--ink-secondary);
+      overflow-wrap: anywhere;
+    }
+
+    .branch-meta code {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--ink-primary);
+    }
+
     .row-details {
-      margin-top: 4px;
+      margin-top: 6px;
     }
 
     .row-details summary {
@@ -706,7 +925,7 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
 
     .row-details__body {
       margin-top: 8px;
-      padding: 8px 10px;
+      padding: 10px 12px;
       background: var(--bg-paper);
       border: 1px solid var(--hairline-soft);
       border-radius: 6px;
@@ -715,6 +934,7 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
       gap: 6px 14px;
       font-size: 12px;
       color: var(--ink-secondary);
+      max-width: 100%;
     }
 
     .row-details__body code {
@@ -723,11 +943,60 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
       font-size: 11.5px;
     }
 
+    .diff-preview {
+      width: 100%;
+      max-width: 100%;
+      margin: 6px 0 0;
+      padding: 10px;
+      border-radius: 6px;
+      background: #0F172A;
+      color: #E2E8F0;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      line-height: 1.45;
+      overflow-x: auto;
+      white-space: pre;
+    }
+
     .queue-row__actions {
       display: flex;
       align-items: center;
       gap: 8px;
       flex-shrink: 0;
+      flex-wrap: wrap;
+    }
+
+    .badge-inline {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 3px 8px;
+      border-radius: 5px;
+      white-space: nowrap;
+    }
+
+    .badge-inline--pending {
+      background: var(--amber-tint);
+      color: var(--amber);
+      border: 1px solid var(--amber-border);
+    }
+
+    .badge-inline--pass {
+      background: var(--emerald-tint);
+      color: var(--emerald);
+      border: 1px solid var(--emerald-border);
+    }
+
+    .badge-inline--fail {
+      background: var(--crimson-tint);
+      color: var(--crimson);
+      border: 1px solid var(--crimson-border);
+    }
+
+    .badge-inline--neutral {
+      background: var(--bg-paper);
+      color: var(--ink-secondary);
+      border: 1px solid var(--hairline);
     }
 
     .delta {
@@ -830,6 +1099,7 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
       display: inline-flex;
       flex-direction: column;
       align-items: center;
+      gap: 2px;
     }
 
     .step-label {
@@ -842,12 +1112,43 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
       white-space: nowrap;
     }
 
+    .step-state {
+      font-family: var(--mono);
+      font-size: 10px;
+      font-weight: 600;
+      letter-spacing: 0.03em;
+    }
+
+    .step-state--done {
+      color: var(--emerald);
+    }
+
+    .step-state--pending {
+      color: var(--amber);
+    }
+
+    .step-state--skipped {
+      color: var(--ink-muted);
+    }
+
+    .step-state--blocked {
+      color: var(--crimson);
+    }
+
     .step-icon--done {
       color: var(--emerald);
     }
 
-    .step-icon--idle {
+    .step-icon--pending {
+      color: var(--amber);
+    }
+
+    .step-icon--skipped {
       color: var(--ink-muted);
+    }
+
+    .step-icon--blocked {
+      color: var(--crimson);
     }
 
     .step-arrow {
@@ -860,7 +1161,7 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
       display: flex;
       flex-direction: column;
       align-items: center;
-      margin-top: 8px;
+      margin-top: 10px;
     }
 
     .trace-line {
@@ -960,10 +1261,6 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
         font-size: 22px;
       }
 
-      .masthead__sub {
-        white-space: normal;
-      }
-
       .kpi-strip {
         grid-template-columns: repeat(2, minmax(0, 1fr));
         gap: 18px 14px;
@@ -984,14 +1281,15 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
       }
 
       .kpi-value {
-        font-size: 22px;
+        font-size: 20px;
       }
 
       .main-grid {
         grid-template-columns: 1fr;
       }
 
-      .queue-row {
+      .queue-row,
+      .oracle-row {
         flex-direction: column;
         align-items: flex-start;
         gap: 10px;
@@ -1032,7 +1330,7 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
     <header class="masthead">
       <div>
         <h1 class="masthead__title">NightShift Crucible · 07:00 AM Gazette</h1>
-        <p class="masthead__sub">Unattended Run · ${escapeHtml(formatUtcShort(model.startUtc))} to ${escapeHtml(formatUtcShort(model.endUtc))} (${escapeHtml(model.durationLabel)}) · ${escapeHtml(model.mode)} · ${escapeHtml(model.shortRunId)}</p>
+        <p class="masthead__sub">${escapeHtml(model.mode)} run · ${escapeHtml(formatUtcShort(model.startUtc))} to ${escapeHtml(formatUtcShort(model.endUtc))} · active ${escapeHtml(model.activeWorkLabel)}, downtime ${escapeHtml(model.downtimeLabel)} (wall ${escapeHtml(model.durationLabel)}) · ${escapeHtml(model.shortRunId)}</p>
       </div>
       <div class="masthead__controls">
         <span class="${badgeClass}"><span class="pill__dot" aria-hidden="true"></span>${escapeHtml(model.gateBadgeText)}</span>
@@ -1045,20 +1343,20 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
 
     <section class="kpi-strip" aria-label="Shift Key Metrics">
       <div class="kpi-cell">
-        <div class="kpi-value">${escapeHtml(model.durationLabel)}</div>
-        <div class="kpi-label">Unattended · ${model.humanInputs} human inputs</div>
+        <div class="kpi-value">${escapeHtml(model.activeWorkLabel)}</div>
+        <div class="kpi-label">Active work · ${escapeHtml(model.downtimeLabel)} downtime · ${model.promptInteractions} prompt inputs</div>
       </div>
       <div class="kpi-cell">
         <div class="kpi-value">${escapeHtml(model.mutationScorePct)}</div>
         <div class="kpi-label">Mutation score · ${model.mutationsKilled} killed / ${model.mutationsEvaluated} eval</div>
       </div>
       <div class="kpi-cell">
-        <div class="kpi-value">${escapeHtml(kpi3Value)}</div>
-        <div class="kpi-label">${escapeHtml(kpi3Sub)}</div>
+        <div class="kpi-value">${model.oracleAnomalies} / ${model.oracleStreamsChecked.toLocaleString("en-US")}</div>
+        <div class="kpi-label">Oracle anomalies · ${model.verifiedCount} code ${model.verifiedCount === 1 ? "patch" : "patches"} (${model.promotedCount} Sonar OK)</div>
       </div>
       <div class="kpi-cell">
-        <div class="kpi-value">${model.resumeCount} ${model.resumeCount === 1 ? "Kill" : "Kills"} &#8594; ${model.duplicateStartsAfterDone} Dupes</div>
-        <div class="kpi-label">Pull-the-Plug · ${model.tirionSucceeded}/${model.tirionAttempts} Tirion edits</div>
+        <div class="kpi-value">${model.processRestarts} ${model.processRestarts === 1 ? "Restart" : "Restarts"} &#8594; ${model.duplicateStartsAfterDone} Dupes</div>
+        <div class="kpi-label">WAL recovery · ${model.tirionSucceeded}/${model.tirionAttempts} Tirion · ${model.promptInteractions} prompts</div>
       </div>
     </section>
 
@@ -1066,17 +1364,27 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
       <div class="left-stack">
         <section class="panel" aria-labelledby="queue-heading">
           <div class="panel__head">
-            <h2 class="panel__title" id="queue-heading">Overnight Verification Feed &amp; Approval Queue</h2>
-            <span class="panel__meta">${model.verifiedCount} ready</span>
+            <h2 class="panel__title" id="queue-heading">Applicable Code &amp; Test Patches</h2>
+            <span class="panel__meta">${escapeHtml(queueMetaLabel)}</span>
           </div>
           <div class="queue-list">
             ${candidateRowsHtml}
           </div>
         </section>
 
+        <section class="panel" aria-labelledby="oracle-heading">
+          <div class="panel__head">
+            <h2 class="panel__title" id="oracle-heading">Zero-Diff Oracle Verification Slices</h2>
+            <span class="panel__meta">${model.oracleSlices.length} ${model.oracleSlices.length === 1 ? "slice" : "slices"} · ${model.oracleStreamsChecked.toLocaleString("en-US")} streams</span>
+          </div>
+          <div class="queue-list">
+            ${oracleRowsHtml}
+          </div>
+        </section>
+
         <section class="panel" aria-labelledby="relay-heading">
           <div class="panel__head">
-            <h2 class="panel__title" id="relay-heading">Durable 6-Step Relay &amp; Pull-the-Plug Trace</h2>
+            <h2 class="panel__title" id="relay-heading">Durable 6-Step Relay &amp; Recovery Trace</h2>
             <span class="panel__meta">${model.totalEvents} events</span>
           </div>
           <div class="relay-body">
@@ -1084,7 +1392,7 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
               ${stepperHtml}
             </div>
             <div class="trace-connector">
-              <div class="trace-line${model.resumeCount > 0 ? "" : " trace-line--neutral"}" aria-hidden="true"></div>
+              <div class="trace-line${model.processRestarts > 0 ? "" : " trace-line--neutral"}" aria-hidden="true"></div>
               <div class="${traceToneClass}">${escapeHtml(model.resumeTraceLabel)}</div>
             </div>
           </div>
@@ -1106,17 +1414,17 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
 
     <footer class="footer">
       <span>Source ledger: <code>${escapeHtml(model.jsonlRelPath)}</code> · Base SHA <code>${escapeHtml(model.baseSha)}</code></span>
-      <span>Scope: 100% local evidence bound directly to run JSONL; unexecuted cloud gates remain pending.</span>
+      <span>Scope: 100% local evidence bound directly to run JSONL; unexecuted stages remain PENDING or SKIPPED.</span>
     </footer>
   </main>
 
   <dialog class="briefing-dialog" id="briefing-dialog" aria-labelledby="briefing-title">
     <h2 id="briefing-title">07:00 AM Shift Briefing · Run ${escapeHtml(model.shortRunId)}</h2>
     <ul>
-      <li><strong>Mode &amp; Duration:</strong> ${escapeHtml(model.mode)} run (${escapeHtml(model.durationLabel)}, ${model.humanInputs} human inputs).</li>
-      <li><strong>Mutations &amp; Oracle:</strong> ${model.mutationsKilled} killed / ${model.mutationsEvaluated} evaluated (${escapeHtml(model.mutationScorePct)}); ${model.oracleStreamsChecked.toLocaleString("en-US")} cross-property streams checked (${model.oracleAnomalies} anomalies).</li>
-      <li><strong>Approval Queue &amp; Autopsy:</strong> ${model.verifiedCount} verified candidate(s) awaiting manual merge; ${model.rejectedCount} rejected/rolled back with zero main-branch impact.</li>
-      <li><strong>Crash-Recovery Integrity:</strong> ${model.resumeCount} resume event(s), ${model.duplicateStartsAfterDone} duplicate START(s) after DONE.</li>
+      <li><strong>Mode &amp; Timing:</strong> ${escapeHtml(model.mode)} run — active work ${escapeHtml(model.activeWorkLabel)}, downtime ${escapeHtml(model.downtimeLabel)} (wall ${escapeHtml(model.durationLabel)}); ${model.promptInteractions} prompt interactions, ${model.processRestarts} process restarts.</li>
+      <li><strong>Mutations &amp; Oracle:</strong> ${model.mutationsKilled} killed / ${model.mutationsEvaluated} evaluated (${escapeHtml(model.mutationScorePct)}); ${model.oracleStreamsChecked.toLocaleString("en-US")} cross-property oracle streams checked (${model.oracleAnomalies} anomalies, zero-diff).</li>
+      <li><strong>Applicable Patches &amp; Autopsy:</strong> ${model.verifiedCount} local branch candidate(s) (${model.promotedCount} Sonar OK merge-ready, ${model.pendingSonarCount} pending Sonar); ${model.rejectedCount} rejected/rolled back with zero main-branch impact.</li>
+      <li><strong>Recovery Integrity:</strong> ${model.processRestarts} process restart(s), ${model.duplicateStartsAfterDone} duplicate START(s) after DONE.</li>
     </ul>
     <button type="button" class="btn-outline" id="briefing-close">Close Briefing</button>
   </dialog>

@@ -142,6 +142,7 @@ async function sonarGetJson<T>(
 interface RawQualityGateResponse {
   readonly projectStatus?: {
     readonly status?: string;
+    readonly analysisId?: string;
     readonly ignoredConditions?: boolean;
     readonly conditions?: ReadonlyArray<{
       readonly status?: string;
@@ -201,6 +202,7 @@ interface RawHotspotsResponse {
 
 interface RawMeasuresResponse {
   readonly component?: {
+    readonly analysisId?: string;
     readonly measures?: ReadonlyArray<{
       readonly metric?: string;
       readonly value?: string;
@@ -320,6 +322,34 @@ export async function evaluateSonarPromotionGate(params: EvaluateSonarGateParams
   const config = params.config;
   const fetchImpl = params.fetchImpl ?? fetch;
 
+  // Fail-closed guard: promotion requires a real candidate commit SHA strictly distinct from baseSha.
+  if (!params.expectedHeadSha || params.expectedHeadSha === params.baseSha) {
+    return {
+      promoted: false,
+      status: "BLOCKED",
+      binding: {
+        projectKey: config.projectKey,
+        baseSha: params.baseSha,
+        headSha: params.expectedHeadSha,
+        analyzedSha: null,
+        analysisId: null,
+        gateStatus: "NONE",
+        utc,
+        analysisUtc: null,
+        refKind,
+        refValue,
+      },
+      reasons: [
+        `Candidate head SHA must be present and strictly distinct from baseSha (${params.baseSha}); refusing to approve using baseSha.`,
+      ],
+      unreviewedHotspots: 0,
+      openIssuesCount: 0,
+      issues: [],
+      hotspots: [],
+      measures: emptyMeasures(),
+    };
+  }
+
   // Guard against base branch drift before calling remote API.
   if (params.currentBaseSha !== undefined && params.currentBaseSha !== params.baseSha) {
     return {
@@ -346,20 +376,68 @@ export async function evaluateSonarPromotionGate(params: EvaluateSonarGateParams
     };
   }
 
+  const resolveLatestAnalysis = async (
+    refQuery: Record<string, string>
+  ): Promise<{
+    readonly analysisId: string | null;
+    readonly analyzedSha: string | null;
+    readonly analysisUtc: string | null;
+    readonly isSynthesizedPrId: boolean;
+  }> => {
+    const analysesRes = await sonarGetJson<RawAnalysesResponse>(
+      config,
+      "/api/project_analyses/search",
+      { project: config.projectKey, ps: "5", ...refQuery },
+      fetchImpl
+    );
+    const latestAnalysis = analysesRes.analyses?.[0];
+    let analysisId = latestAnalysis?.key ?? null;
+    let analyzedSha = latestAnalysis?.revision ?? null;
+    let analysisUtc = latestAnalysis?.date ?? null;
+    let isSynthesizedPrId = false;
+
+    if (config.pullRequest && (!analyzedSha || !analysisId)) {
+      const prListRes = await sonarGetJson<RawPullRequestsResponse>(
+        config,
+        "/api/project_pull_requests/list",
+        { project: config.projectKey },
+        fetchImpl
+      );
+      const matchedPr = (prListRes.pullRequests ?? []).find((pr) => String(pr.key ?? "") === config.pullRequest);
+      if (matchedPr) {
+        analyzedSha = analyzedSha ?? matchedPr.commit?.sha ?? null;
+        analysisUtc = analysisUtc ?? matchedPr.analysisDate ?? null;
+        if (!analysisId) {
+          if (matchedPr.analysisId) {
+            analysisId = matchedPr.analysisId;
+          } else if (matchedPr.analysisDate) {
+            analysisId = `pr-${matchedPr.key}-${matchedPr.analysisDate}`;
+            isSynthesizedPrId = true;
+          }
+        }
+      }
+    }
+
+    return { analysisId, analyzedSha, analysisUtc, isSynthesizedPrId };
+  };
+
   try {
     const refQuery = buildRefQuery(config);
+    const snapBefore = await resolveLatestAnalysis(refQuery);
+    const analysisId = snapBefore.analysisId;
+    const analyzedSha = snapBefore.analyzedSha;
+    const analysisUtc = snapBefore.analysisUtc;
 
-    const [gateRes, analysesRes, issues, hotspotsRes, measuresRes] = await Promise.all([
+    const gateQuery: Record<string, string> =
+      analysisId && !snapBefore.isSynthesizedPrId
+        ? { analysisId }
+        : { projectKey: config.projectKey, ...refQuery };
+
+    const [gateRes, issues, hotspotsRes, measuresRes] = await Promise.all([
       sonarGetJson<RawQualityGateResponse>(
         config,
         "/api/qualitygates/project_status",
-        { projectKey: config.projectKey, ...refQuery },
-        fetchImpl
-      ),
-      sonarGetJson<RawAnalysesResponse>(
-        config,
-        "/api/project_analyses/search",
-        { project: config.projectKey, ps: "5", ...refQuery },
+        gateQuery,
         fetchImpl
       ),
       fetchSonarIssues(config, { inNewCodePeriod: true, fetchImpl }),
@@ -381,25 +459,8 @@ export async function evaluateSonarPromotionGate(params: EvaluateSonarGateParams
       ),
     ]);
 
-    const latestAnalysis = analysesRes.analyses?.[0];
-    let analysisId = latestAnalysis?.key ?? null;
-    let analyzedSha = latestAnalysis?.revision ?? null;
-    let analysisUtc = latestAnalysis?.date ?? null;
-
-    if (config.pullRequest && (!analyzedSha || !analysisId)) {
-      const prListRes = await sonarGetJson<RawPullRequestsResponse>(
-        config,
-        "/api/project_pull_requests/list",
-        { project: config.projectKey },
-        fetchImpl
-      );
-      const matchedPr = (prListRes.pullRequests ?? []).find((pr) => String(pr.key ?? "") === config.pullRequest);
-      if (matchedPr) {
-        analyzedSha = analyzedSha ?? matchedPr.commit?.sha ?? null;
-        analysisUtc = analysisUtc ?? matchedPr.analysisDate ?? null;
-        analysisId = analysisId ?? matchedPr.analysisId ?? (matchedPr.analysisDate ? `pr-${matchedPr.key}-${matchedPr.analysisDate}` : null);
-      }
-    }
+    // Re-read latest analysis after fetching all endpoints to prove single-analysisId snapshot consistency.
+    const snapAfter = await resolveLatestAnalysis(refQuery);
 
     const conditions = gateRes.projectStatus?.conditions ?? [];
     const ignoredConditions = Boolean(gateRes.projectStatus?.ignoredConditions);
@@ -430,6 +491,22 @@ export async function evaluateSonarPromotionGate(params: EvaluateSonarGateParams
     }
     if (!analysisId) {
       reasons.push("Missing SonarQube Cloud analysisId binding.");
+    } else {
+      if (snapAfter.analysisId !== analysisId || snapAfter.analyzedSha !== analyzedSha) {
+        reasons.push(
+          `Inconsistent Sonar analysisId across requests (before=${analysisId}@${analyzedSha ?? "null"}, after=${snapAfter.analysisId ?? "null"}@${snapAfter.analyzedSha ?? "null"}).`
+        );
+      }
+      if (gateRes.projectStatus?.analysisId && gateRes.projectStatus.analysisId !== analysisId) {
+        reasons.push(
+          `Quality Gate response analysisId (${gateRes.projectStatus.analysisId}) does not match expected analysisId (${analysisId}).`
+        );
+      }
+      if (measuresRes.component?.analysisId && measuresRes.component.analysisId !== analysisId) {
+        reasons.push(
+          `Measures response analysisId (${measuresRes.component.analysisId}) does not match expected analysisId (${analysisId}).`
+        );
+      }
     }
     if (!analyzedSha) {
       reasons.push("Missing analyzed commit SHA in SonarQube Cloud metadata.");
@@ -440,22 +517,37 @@ export async function evaluateSonarPromotionGate(params: EvaluateSonarGateParams
       reasons.push(`${unreviewedHotspots} unreviewed security hotspot(s) in TO_REVIEW state; auto-approval is forbidden.`);
     }
 
-    // Independent new-code checks (protects against <20 new lines condition omission).
-    const effectiveCoverage = measures.newCoverage ?? params.localLcovNewCoveragePct ?? null;
-    if (effectiveCoverage !== null && effectiveCoverage < 80) {
-      reasons.push(`New code coverage ${effectiveCoverage.toFixed(1)}% is below 80.0% floor.`);
+    // Fail-closed: require ALL 5 new-code metrics from the same analysisId (never promote when any metric is missing/null).
+    if (measures.newCoverage === null) {
+      reasons.push("Missing required Sonar metric: new_coverage (fail-closed).");
+    } else if (measures.newCoverage < 80) {
+      reasons.push(`New code coverage ${measures.newCoverage.toFixed(1)}% is below 80.0% floor.`);
     }
-    if (measures.newDuplicatedLinesDensity !== null && measures.newDuplicatedLinesDensity > 3) {
+    if (params.localLcovNewCoveragePct !== undefined && params.localLcovNewCoveragePct !== null && params.localLcovNewCoveragePct < 80) {
+      reasons.push(`Local LCOV new code coverage ${params.localLcovNewCoveragePct.toFixed(1)}% is below 80.0% floor.`);
+    }
+
+    if (measures.newDuplicatedLinesDensity === null) {
+      reasons.push("Missing required Sonar metric: new_duplicated_lines_density (fail-closed).");
+    } else if (measures.newDuplicatedLinesDensity > 3) {
       reasons.push(`New code duplication ${measures.newDuplicatedLinesDensity.toFixed(1)}% exceeds 3.0% limit.`);
     }
-    if (measures.newBugs !== null && measures.newBugs > 0) {
+
+    if (measures.newBugs === null) {
+      reasons.push("Missing required Sonar metric: new_bugs (fail-closed).");
+    } else if (measures.newBugs > 0) {
       reasons.push(`New code contains ${measures.newBugs} bug(s) (limit 0).`);
     }
-    if (measures.newVulnerabilities !== null && measures.newVulnerabilities > 0) {
+
+    if (measures.newVulnerabilities === null) {
+      reasons.push("Missing required Sonar metric: new_vulnerabilities (fail-closed).");
+    } else if (measures.newVulnerabilities > 0) {
       reasons.push(`New code contains ${measures.newVulnerabilities} vulnerability(ies) (limit 0).`);
     }
-    if (
-      measures.newMaintainabilityRating !== null &&
+
+    if (measures.newMaintainabilityRating === null) {
+      reasons.push("Missing required Sonar metric: new_maintainability_rating (fail-closed).");
+    } else if (
       measures.newMaintainabilityRating !== "1" &&
       measures.newMaintainabilityRating !== "1.0" &&
       measures.newMaintainabilityRating.toUpperCase() !== "A"

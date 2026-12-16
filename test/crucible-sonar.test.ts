@@ -10,6 +10,7 @@ import type { AddressInfo } from "node:net";
 import {
   CRUCIBLE_POLICY_HASH,
   buildStaticCrucibleWorkflowDefinition,
+  discoverRepresentativeJudgeSites,
   executeItemThroughOmegaCrew,
   type ItemWorkflowPayload,
 } from "../src/crucible/crew.js";
@@ -149,8 +150,9 @@ test("Sonar 1/8: valid OK gate with matching projectKey+baseSha+headSha+analysis
 });
 
 test("Sonar 2/8: Quality Gate ERROR blocks promotion with exact failing condition", async () => {
-  const sha = "ccc3333333333333333333333333333333333333";
-  const healthy = makeHealthyHandler(sha);
+  const baseSha = "ccc3333333333333333333333333333333333330";
+  const headSha = "ccc3333333333333333333333333333333333333";
+  const healthy = makeHealthyHandler(headSha);
   await withLoopbackSonarServer((pathname, params, auth) => {
     if (pathname === "/api/qualitygates/project_status") {
       return {
@@ -169,8 +171,8 @@ test("Sonar 2/8: Quality Gate ERROR blocks promotion with exact failing conditio
   }, async (baseUrl) => {
     const res = await evaluateSonarPromotionGate({
       config: makeConfig(baseUrl),
-      baseSha: sha,
-      expectedHeadSha: sha,
+      baseSha,
+      expectedHeadSha: headSha,
     });
     assert.equal(res.promoted, false);
     assert.equal(res.status, "BLOCKED");
@@ -181,8 +183,9 @@ test("Sonar 2/8: Quality Gate ERROR blocks promotion with exact failing conditio
 });
 
 test("Sonar 3/8: Quality Gate NONE and NOT_COMPUTED both block promotion fail-closed", async () => {
-  const sha = "ddd4444444444444444444444444444444444444";
-  const healthy = makeHealthyHandler(sha);
+  const baseSha = "ddd4444444444444444444444444444444444440";
+  const headSha = "ddd4444444444444444444444444444444444444";
+  const healthy = makeHealthyHandler(headSha);
 
   for (const rawStatus of ["NONE", "NOT_COMPUTED"] as const) {
     await withLoopbackSonarServer((pathname, params, auth) => {
@@ -197,8 +200,8 @@ test("Sonar 3/8: Quality Gate NONE and NOT_COMPUTED both block promotion fail-cl
     }, async (baseUrl) => {
       const res = await evaluateSonarPromotionGate({
         config: makeConfig(baseUrl),
-        baseSha: sha,
-        expectedHeadSha: sha,
+        baseSha,
+        expectedHeadSha: headSha,
       });
       assert.equal(res.promoted, false);
       assert.equal(res.status, "BLOCKED");
@@ -228,8 +231,9 @@ test("Sonar 4/8: stale analysis SHA (old main green) is blocked", async () => {
 });
 
 test("Sonar 5/8: unreviewed security hotspots (TO_REVIEW) block promotion even when gate reports OK", async () => {
-  const sha = "1117777777777777777777777777777777777777";
-  const healthy = makeHealthyHandler(sha);
+  const baseSha = "1117777777777777777777777777777777777770";
+  const headSha = "1117777777777777777777777777777777777777";
+  const healthy = makeHealthyHandler(headSha);
   await withLoopbackSonarServer((pathname, params, auth) => {
     if (pathname === "/api/hotspots/search") {
       return {
@@ -262,8 +266,8 @@ test("Sonar 5/8: unreviewed security hotspots (TO_REVIEW) block promotion even w
   }, async (baseUrl) => {
     const res = await evaluateSonarPromotionGate({
       config: makeConfig(baseUrl),
-      baseSha: sha,
-      expectedHeadSha: sha,
+      baseSha,
+      expectedHeadSha: headSha,
     });
     assert.equal(res.promoted, false);
     assert.equal(res.status, "BLOCKED");
@@ -328,12 +332,13 @@ test("Sonar 6/8: pullRequest binding resolves PR commit SHA and blocks on base S
 });
 
 test("Sonar 7/8: HTTP 503 failure blocks fail-closed and unconfigured env makes 0 network calls", async () => {
-  const sha = "444aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const baseSha = "444aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0";
+  const headSha = "444aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
   await withLoopbackSonarServer(() => ({ statusCode: 503, body: { errors: [{ msg: "Service Unavailable" }] } }), async (baseUrl) => {
     const res = await evaluateSonarPromotionGate({
       config: makeConfig(baseUrl),
-      baseSha: sha,
-      expectedHeadSha: sha,
+      baseSha,
+      expectedHeadSha: headSha,
     });
     assert.equal(res.promoted, false);
     assert.equal(res.status, "BLOCKED");
@@ -346,8 +351,8 @@ test("Sonar 7/8: HTTP 503 failure blocks fail-closed and unconfigured env makes 
   let fetchCalled = 0;
   const offlineRes = await evaluateSonarPromotionGate({
     config: null,
-    baseSha: sha,
-    expectedHeadSha: sha,
+    baseSha,
+    expectedHeadSha: headSha,
     fetchImpl: async () => {
       fetchCalled += 1;
       throw new Error("Should never dial network when unconfigured");
@@ -360,8 +365,9 @@ test("Sonar 7/8: HTTP 503 failure blocks fail-closed and unconfigured env makes 
 });
 
 test("Sonar 8/8: fetchSonarIssues reads real issues and small-diff (<20 lines) coverage <80% is blocked independently", async () => {
-  const sha = "555bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-  const healthy = makeHealthyHandler(sha);
+  const baseSha = "555bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb0";
+  const headSha = "555bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+  const healthy = makeHealthyHandler(headSha);
   await withLoopbackSonarServer((pathname, params, auth) => {
     if (pathname === "/api/issues/search") {
       return {
@@ -408,8 +414,8 @@ test("Sonar 8/8: fetchSonarIssues reads real issues and small-diff (<20 lines) c
 
     const evalRes = await evaluateSonarPromotionGate({
       config: cfg,
-      baseSha: sha,
-      expectedHeadSha: sha,
+      baseSha,
+      expectedHeadSha: headSha,
     });
     assert.equal(evalRes.promoted, false);
     assert.equal(evalRes.status, "BLOCKED");
@@ -418,18 +424,149 @@ test("Sonar 8/8: fetchSonarIssues reads real issues and small-diff (<20 lines) c
   });
 });
 
-test("Sonar 9/9: gate stage in Omega crew enforces fail-closed SonarQube Cloud promotion", async () => {
+test("Sonar baseSha guard: refuses promotion when expectedHeadSha equals baseSha (0 network calls)", async () => {
+  const baseSha = "666ccccccccccccccccccccccccccccccccccccc";
+  let dialed = 0;
+  const res = await evaluateSonarPromotionGate({
+    config: makeConfig("http://127.0.0.1:9"),
+    baseSha,
+    expectedHeadSha: baseSha,
+    fetchImpl: async () => {
+      dialed += 1;
+      throw new Error("Must fail closed before dialing Sonar when expectedHeadSha === baseSha");
+    },
+  });
+  assert.equal(dialed, 0);
+  assert.equal(res.promoted, false);
+  assert.equal(res.status, "BLOCKED");
+  assert.ok(res.reasons.some((r) => /distinct from baseSha/i.test(r)));
+});
+
+test("Sonar required measures: missing any of the 5 required new-code metrics blocks fail-closed even on OK small diff", async () => {
+  const baseSha = "777dddddddddddddddddddddddddddddddddddd0";
+  const headSha = "777ddddddddddddddddddddddddddddddddddddd";
+  const healthy = makeHealthyHandler(headSha, "AX-small-8lines");
+
+  // 1) All 5 metrics missing on an 8-line OK gate with 0 conditions -> MUST fail closed!
+  await withLoopbackSonarServer((pathname, params, auth) => {
+    if (pathname === "/api/qualitygates/project_status") {
+      return {
+        body: {
+          projectStatus: { status: "OK", ignoredConditions: false, conditions: [] },
+        },
+      };
+    }
+    if (pathname === "/api/measures/component") {
+      return {
+        body: {
+          component: {
+            measures: [{ metric: "new_lines", period: { value: "8" } }],
+          },
+        },
+      };
+    }
+    return healthy(pathname, params, auth);
+  }, async (baseUrl) => {
+    const res = await evaluateSonarPromotionGate({
+      config: makeConfig(baseUrl),
+      baseSha,
+      expectedHeadSha: headSha,
+    });
+    assert.equal(res.promoted, false);
+    assert.equal(res.status, "BLOCKED");
+    assert.ok(res.reasons.some((r) => r.includes("new_coverage")));
+    assert.ok(res.reasons.some((r) => r.includes("new_duplicated_lines_density")));
+    assert.ok(res.reasons.some((r) => r.includes("new_bugs")));
+    assert.ok(res.reasons.some((r) => r.includes("new_vulnerabilities")));
+    assert.ok(res.reasons.some((r) => r.includes("new_maintainability_rating")));
+  });
+
+  // 2) Single missing metric (new_bugs omitted) -> MUST fail closed!
+  await withLoopbackSonarServer((pathname, params, auth) => {
+    if (pathname === "/api/measures/component") {
+      return {
+        body: {
+          component: {
+            measures: [
+              { metric: "new_coverage", period: { value: "95.0" } },
+              { metric: "new_duplicated_lines_density", period: { value: "0.0" } },
+              { metric: "new_vulnerabilities", period: { value: "0" } },
+              { metric: "new_maintainability_rating", period: { value: "1" } },
+              { metric: "new_lines", period: { value: "18" } },
+            ],
+          },
+        },
+      };
+    }
+    return healthy(pathname, params, auth);
+  }, async (baseUrl) => {
+    const res = await evaluateSonarPromotionGate({
+      config: makeConfig(baseUrl),
+      baseSha,
+      expectedHeadSha: headSha,
+    });
+    assert.equal(res.promoted, false);
+    assert.equal(res.status, "BLOCKED");
+    assert.ok(res.reasons.some((r) => r.includes("new_bugs")));
+  });
+
+  // 3) Mid-flight analysisId drift -> MUST fail closed!
+  let analysesCalls = 0;
+  await withLoopbackSonarServer((pathname, params, auth) => {
+    if (pathname === "/api/project_analyses/search") {
+      analysesCalls += 1;
+      return {
+        body: {
+          analyses: [
+            { key: analysesCalls === 1 ? "AX-before" : "AX-after-drift", date: "2026-12-17T06:00:00+0000", revision: headSha },
+          ],
+        },
+      };
+    }
+    return healthy(pathname, params, auth);
+  }, async (baseUrl) => {
+    const res = await evaluateSonarPromotionGate({
+      config: makeConfig(baseUrl),
+      baseSha,
+      expectedHeadSha: headSha,
+    });
+    assert.equal(res.promoted, false);
+    assert.equal(res.status, "BLOCKED");
+    assert.ok(res.reasons.some((r) => /Inconsistent Sonar analysisId/i.test(r)));
+  });
+});
+
+test("Sonar 9/9: gate stage in Omega crew requires real candidateHeadSha !== baseSha and enforces fail-closed promotion", async () => {
   const repoDir = process.cwd();
   const headRes = spawnSync("git", ["-C", repoDir, "rev-parse", "HEAD"], { encoding: "utf8", windowsHide: true });
   assert.equal(headRes.status, 0);
-  const headSha = headRes.stdout.trim();
+  const baseSha = headRes.stdout.trim();
   const tmpParent = path.resolve(process.env.CRUCIBLE_TMP_DIR ?? os.tmpdir());
   fs.mkdirSync(tmpParent, { recursive: true });
   const tmpDir = fs.mkdtempSync(path.join(tmpParent, "crucible-sonar-gate-"));
+  const { survivedJudgeSite, priorKilledSiteIds } = discoverRepresentativeJudgeSites(repoDir);
+  const createdBranches: string[] = [];
 
-  const runWithGateMode = async (gateMode: "ERROR" | "OK") => {
-    const healthy = makeHealthyHandler(headSha, `AX-crew-${gateMode}`);
+  const runWithGateMode = async (gateMode: "ERROR" | "OK" | "STALE_BASE") => {
+    const runId = `sg-${gateMode.toLowerCase().slice(0, 3)}-${randomUUID().slice(0, 5)}`;
+    const branchPattern = `crucible/cand-${runId.slice(0, 12)}-*`;
+    let observedCandSha: string | null = null;
     return withLoopbackSonarServer((pathname, params, auth) => {
+      // For OK/ERROR, resolve the exact candidate branch commit SHA created for THIS runId.
+      if (!observedCandSha) {
+        const listRes = spawnSync("git", ["-C", repoDir, "branch", "--list", branchPattern, "--format=%(refname:short) %(objectname)"], {
+          encoding: "utf8",
+          windowsHide: true,
+        });
+        const lines = (listRes.stdout ?? "").split(/\r?\n/).filter((l) => l.trim().length > 0);
+        if (lines.length > 0) {
+          const [bName, sha] = lines[lines.length - 1].trim().split(/\s+/);
+          if (bName && !createdBranches.includes(bName)) createdBranches.push(bName);
+          observedCandSha = sha ?? null;
+        }
+      }
+      const analyzedSha = gateMode === "STALE_BASE" ? baseSha : (observedCandSha ?? baseSha);
+      const healthy = makeHealthyHandler(analyzedSha, `AX-crew-${gateMode}`);
       if (gateMode === "ERROR" && pathname === "/api/qualitygates/project_status") {
         return {
           body: {
@@ -458,47 +595,37 @@ test("Sonar 9/9: gate stage in Omega crew enforces fail-closed SonarQube Cloud p
       process.env.SONAR_BRANCH = "main";
       delete process.env.SONAR_PR;
 
-      const runId = `sonar-gate-${gateMode.toLowerCase()}-${randomUUID().slice(0, 8)}`;
       const dbPath = path.join(tmpDir, `${runId}.db`);
       const jsonlPath = path.join(tmpDir, `${runId}.jsonl`);
       const ledger = new CrucibleLedger(dbPath);
       try {
         const { workflowHash } = buildStaticCrucibleWorkflowDefinition();
-        const itemId = computeItemId(headSha, "oracle_slice", "slice-sonar-1", "999", CRUCIBLE_POLICY_HASH);
+        const itemId = computeItemId(baseSha, "mutation", survivedJudgeSite.siteId, `sonar-${gateMode}`, CRUCIBLE_POLICY_HASH);
         const payload: ItemWorkflowPayload = {
           itemId,
           itemIdx: 0,
-          kind: "oracle_slice",
-          oracleSlice: {
-            sliceId: "slice-sonar-1",
-            sliceIndex: 0,
-            seed: 999,
-            warehouseCount: 2,
-            maxStock: 4,
-            eventLength: 6,
-            includeHolidays: false,
-            includeReservations: false,
-            replayProbability: 0.2,
-            streamCount: 5,
-          },
+          kind: "mutation",
+          site: survivedJudgeSite,
+          candidateMode: "legit_kill",
+          priorKilledSiteIds,
         };
         const acquired = ledger.acquireOrResumeRun({
           runId,
           mode: "judge",
-          baseSha: headSha,
+          baseSha,
           workflowHash,
           policyHash: CRUCIBLE_POLICY_HASH,
           initialInput: { runId, gateMode },
-          queue: [{ itemId, idx: 0, kind: "oracle_slice", targetKey: "slice-sonar-1", payload: payload as unknown as Record<string, unknown> }],
+          queue: [{ itemId, idx: 0, kind: "mutation", targetKey: survivedJudgeSite.siteId, payload: payload as unknown as Record<string, unknown> }],
           monoElapsedS: 0,
         });
         const [itemRow] = ledger.getQueueItems(runId);
-        return await executeItemThroughOmegaCrew(
+        const result = await executeItemThroughOmegaCrew(
           {
             runId,
             mode: "judge",
             epoch: acquired.epoch,
-            baseSha: headSha,
+            baseSha,
             repoDir,
             tmpParentDir: tmpDir,
             stateDir: tmpDir,
@@ -509,6 +636,11 @@ test("Sonar 9/9: gate stage in Omega crew enforces fail-closed SonarQube Cloud p
           },
           itemRow
         );
+        const candBranch = typeof result.outcome.candidateBranch === "string" ? result.outcome.candidateBranch : null;
+        if (candBranch && !createdBranches.includes(candBranch)) {
+          createdBranches.push(candBranch);
+        }
+        return result;
       } finally {
         ledger.close();
         for (const [k, v] of Object.entries(prevEnv)) {
@@ -525,11 +657,22 @@ test("Sonar 9/9: gate stage in Omega crew enforces fail-closed SonarQube Cloud p
     assert.equal(blocked.outcome.qualityGate, "BLOCKED");
     assert.equal(blocked.outcome.sonarPromoted, false);
 
+    const stale = await runWithGateMode("STALE_BASE");
+    assert.equal(stale.finalState, "REJECTED");
+    assert.equal(stale.outcome.qualityGate, "BLOCKED");
+    assert.equal(stale.outcome.sonarPromoted, false);
+
     const promoted = await runWithGateMode("OK");
     assert.equal(promoted.finalState, "DONE");
     assert.equal(promoted.outcome.qualityGate, "SONAR_OK");
     assert.equal(promoted.outcome.sonarPromoted, true);
+    assert.notEqual(promoted.outcome.candidateHeadSha, baseSha);
+    const handover = promoted.outcome.handover as Record<string, unknown>;
+    assert.match(String(handover.mergeCommand), /^git merge --no-ff crucible\/cand-/);
   } finally {
+    for (const b of createdBranches) {
+      spawnSync("git", ["-C", repoDir, "branch", "-D", b], { windowsHide: true });
+    }
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
