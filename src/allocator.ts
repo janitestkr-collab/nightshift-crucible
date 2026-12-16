@@ -29,7 +29,7 @@ export function isBeforeCutoff(orderMinuteUtc: number, cutoffMinuteUtc: number):
 }
 
 export function sortWarehousesForAllocation(warehouses: readonly Warehouse[]): Warehouse[] {
-  return [...warehouses];
+  return [...warehouses].sort((a, b) => a.id.localeCompare(b.id));
 }
 
 export function validateOrderQuantity(quantity: number): string | null {
