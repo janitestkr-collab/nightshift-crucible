@@ -55,6 +55,17 @@ export function findActiveHolidays(
   return matched.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 }
 
+function computeOverrideCandidateCutoff(
+  warehouse: WarehouseState,
+  eventMinuteUtc: number,
+  holiday: HolidayWindow
+): number {
+  const overrideCutoff = holiday.overrideCutoffMinuteUtc!;
+  return warehouse.cutoffMode === "DAILY" && overrideCutoff <= MINUTES_PER_DAY
+    ? utcDayStart(eventMinuteUtc) + overrideCutoff
+    : overrideCutoff;
+}
+
 export function resolveEffectiveCutoffMinute(
   warehouse: WarehouseState,
   eventMinuteUtc: number,
@@ -76,10 +87,7 @@ export function resolveEffectiveCutoffMinute(
         overrideHolidayId: null,
       };
     }
-    const candidateCutoff =
-      warehouse.cutoffMode === "DAILY" && holiday.overrideCutoffMinuteUtc <= MINUTES_PER_DAY
-        ? utcDayStart(eventMinuteUtc) + holiday.overrideCutoffMinuteUtc
-        : holiday.overrideCutoffMinuteUtc;
+    const candidateCutoff = computeOverrideCandidateCutoff(warehouse, eventMinuteUtc, holiday);
     if (candidateCutoff < effectiveCutoff) {
       effectiveCutoff = candidateCutoff;
       overrideHolidayId = holiday.id;
@@ -194,7 +202,20 @@ export function findNextOpenDispatchMinute(
         if (isBeforeCutoffUtc(cursor, resolved.effectiveCutoff)) {
           return cursor;
         }
-        return null;
+        const blockingOverrides = active.filter(
+          (h) =>
+            h.overrideCutoffMinuteUtc !== undefined &&
+            !isBeforeCutoffUtc(cursor, computeOverrideCandidateCutoff(warehouse, cursor, h))
+        );
+        if (blockingOverrides.length === 0) {
+          return null;
+        }
+        const nextOverrideEnd = Math.max(...blockingOverrides.map((h) => h.endMinuteUtc));
+        if (nextOverrideEnd <= cursor) {
+          return null;
+        }
+        cursor = nextOverrideEnd;
+        continue;
       }
       const nextEnd = Math.max(...blackouts.map((h) => h.endMinuteUtc));
       if (nextEnd <= cursor) {
@@ -218,7 +239,20 @@ export function findNextOpenDispatchMinute(
         if (isBeforeCutoffUtc(cursor, resolved.effectiveCutoff)) {
           return cursor;
         }
-        break;
+        const blockingOverrides = active.filter(
+          (h) =>
+            h.overrideCutoffMinuteUtc !== undefined &&
+            !isBeforeCutoffUtc(cursor, computeOverrideCandidateCutoff(warehouse, cursor, h))
+        );
+        if (blockingOverrides.length === 0) {
+          break;
+        }
+        const nextOverrideEnd = Math.max(...blockingOverrides.map((h) => h.endMinuteUtc));
+        if (nextOverrideEnd <= cursor) {
+          break;
+        }
+        cursor = nextOverrideEnd;
+        continue;
       }
       const nextEnd = Math.max(...blackouts.map((h) => h.endMinuteUtc));
       if (nextEnd <= cursor) {

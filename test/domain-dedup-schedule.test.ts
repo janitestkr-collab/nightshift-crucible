@@ -171,3 +171,39 @@ test("schedule: inactive warehouse has null next open dispatch minute", () => {
   const wh = initializeWarehouseState({ id: "WH-OFF", initialStock: 5, cutoffMinuteUtc: 600, active: false });
   assert.equal(findNextOpenDispatchMinute(wh, 100, []), null);
 });
+
+test("schedule: findNextOpenDispatchMinute re-evaluates at override window end for ABSOLUTE and DAILY", () => {
+  const absWh = initializeWarehouseState({ id: "WH-ABS", initialStock: 5, cutoffMinuteUtc: 600, cutoffMode: "ABSOLUTE" });
+  const dailyWh = initializeWarehouseState({ id: "WH-DAY", initialStock: 5, cutoffMinuteUtc: 600, cutoffMode: "DAILY" });
+  const holidays: HolidayWindow[] = [
+    { id: "OV-EARLY", startMinuteUtc: 100, endMinuteUtc: 300, overrideCutoffMinuteUtc: 200 },
+  ];
+
+  // At minute 220, OV-EARLY blocks dispatch (220 >= 200), but at minute 300 OV-EARLY ends and base cutoff 600 applies.
+  assert.equal(evaluateWarehouseSchedule(absWh, 220, holidays, null).status, "PAST_CUTOFF");
+  assert.equal(evaluateWarehouseSchedule(absWh, 300, holidays, null).status, "ELIGIBLE");
+  assert.equal(findNextOpenDispatchMinute(absWh, 220, holidays), 300);
+  assert.equal(findNextOpenDispatchMinute(dailyWh, 220, holidays), 300);
+
+  // Overlapping overrides: blocking override B [100,400) cutoff 250 extends block to 400; non-blocking override C [100,500) cutoff 450 allows 300.
+  const nestedBlocking: HolidayWindow[] = [
+    { id: "OV-A", startMinuteUtc: 100, endMinuteUtc: 300, overrideCutoffMinuteUtc: 200 },
+    { id: "OV-B", startMinuteUtc: 100, endMinuteUtc: 400, overrideCutoffMinuteUtc: 250 },
+  ];
+  assert.equal(findNextOpenDispatchMinute(absWh, 220, nestedBlocking), 400);
+  assert.equal(findNextOpenDispatchMinute(dailyWh, 220, nestedBlocking), 400);
+
+  const nonBlockingOverlap: HolidayWindow[] = [
+    { id: "OV-A", startMinuteUtc: 100, endMinuteUtc: 300, overrideCutoffMinuteUtc: 200 },
+    { id: "OV-C", startMinuteUtc: 100, endMinuteUtc: 500, overrideCutoffMinuteUtc: 450 },
+  ];
+  assert.equal(findNextOpenDispatchMinute(absWh, 220, nonBlockingOverlap), 300);
+  assert.equal(findNextOpenDispatchMinute(dailyWh, 220, nonBlockingOverlap), 300);
+
+  // Override extending past base cutoff falls back to null (ABSOLUTE) or next UTC day (DAILY).
+  const fullDayOverride: HolidayWindow[] = [
+    { id: "OV-LONG", startMinuteUtc: 100, endMinuteUtc: 700, overrideCutoffMinuteUtc: 200 },
+  ];
+  assert.equal(findNextOpenDispatchMinute(absWh, 220, fullDayOverride), null);
+  assert.equal(findNextOpenDispatchMinute(dailyWh, 220, fullDayOverride), 1440);
+});
