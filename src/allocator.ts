@@ -33,7 +33,7 @@ export function sortWarehousesForAllocation(warehouses: readonly Warehouse[]): W
 }
 
 export function validateOrderQuantity(quantity: number): string | null {
-  if (quantity <= 0) {
+  if (!Number.isInteger(quantity) || quantity <= 0) {
     return "INVALID_QUANTITY";
   }
   return null;
