@@ -1,0 +1,21 @@
+{
+  "name": "nightshift-crucible",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "build": "tsc",
+    "test": "tsc && node --test dist/test/allocator.test.js",
+    "probe": "tsc && node dist/src/probe.js"
+  },
+  "dependencies": {
+    "@future-agi/omega-core": "1.4.2",
+    "@future-agi/omega-memory": "1.4.2",
+    "@future-agi/omega-sdk": "1.4.2"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "typescript": "7.0.2"
+  }
+}
