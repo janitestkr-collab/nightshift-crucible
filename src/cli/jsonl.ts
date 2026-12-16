@@ -6,7 +6,7 @@ export function parseJsonlEvents(rawText: string): OrderEvent[] {
   const events: OrderEvent[] = [];
 
   for (let i = 0; i < lines.length; i += 1) {
-    const trimmed = lines[i].trim();
+    const trimmed = lines[i].charCodeAt(0) === 65279 ? lines[i].slice(1).trim() : lines[i].trim();
     if (trimmed.length === 0) {
       continue;
     }
