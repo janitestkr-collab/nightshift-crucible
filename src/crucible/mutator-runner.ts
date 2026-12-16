@@ -89,6 +89,8 @@ function transpileSingleModuleToJs(mutatedTs: string, fileName: string, options:
     fileName,
     compilerOptions: {
       ...options,
+      module: ts.ModuleKind.ES2022,
+      moduleResolution: ts.ModuleResolutionKind.Bundler,
       sourceMap: false,
       declaration: false,
       inlineSourceMap: false,
@@ -129,11 +131,14 @@ export function evaluateSingleSiteInTemp(
 
   try {
     fs.writeFileSync(targetJsPath, mutatedJs, "utf8");
+    const childEnv: NodeJS.ProcessEnv = { ...process.env, NODE_NO_WARNINGS: "1" };
+    delete childEnv.NODE_TEST_CONTEXT;
+    delete childEnv.NODE_TEST_WORKER_ID;
     const run = spawnSync(process.execPath, ["--test", ...testJsPaths], {
       cwd: tmpWorkspaceDir,
       encoding: "utf8",
       timeout: timeoutMs,
-      env: { ...process.env, NODE_NO_WARNINGS: "1" },
+      env: childEnv,
     });
     const elapsedMs = Math.round(performance.now() - t0);
 
