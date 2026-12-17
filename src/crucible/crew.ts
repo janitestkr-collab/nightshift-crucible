@@ -582,25 +582,17 @@ export function buildTirionWitnessPromptAndStub(
   readonly stubContent: string;
   readonly prompt: string;
 } {
-  const stubContent = `${JSON.stringify(
-    {
-      warehouses: [{ id: "WH-A", initialStock: 1, cutoffMinuteUtc: 600 }],
-      holidays: [],
-      events: [{ eventId: "e1", kind: "ALLOCATE", orderId: "O1", quantity: 1, eventMinuteUtc: 599 }],
-      transformId: propertyId,
-    },
-    null,
-    2
-  )}\n`;
+  const marker = '{"replace":"ME"}';
+  const stubContent = `${marker}\n`;
   const stubHash = createHash("sha256").update(stubContent, "utf8").digest("hex");
   const prompt = [
-    `You MUST call the apply_patch tool (kind "search_replace") on ${targetFile} with expected_sha256 "${stubHash}". Do NOT only print JSON in chat; nothing is saved unless apply_patch runs.`,
-    `Replace the line containing the "events" array (or the exact full file below) with ONE valid JSON object having ONLY keys {"warehouses", "holidays", "events", "transformId"} (NO expected output field).`,
-    `Schema: warehouse={"id":"WH-A","initialStock":1..2,"cutoffMinuteUtc":600}; holiday=[] or [{"id":"H1","startMinuteUtc":590,"endMinuteUtc":610,"warehouseIds":["WH-A"]}]; event={"eventId":"e1","kind":"ALLOCATE"|"RESERVE"|"CONFIRM_RESERVATION"|"RELEASE_RESERVATION"|"CANCEL"|"RESTOCK"|"EXPIRE_RESERVATIONS","orderId":"O1","quantity":1..2,"eventMinuteUtc":599|600|601} (add "reservationId":"R1","ttlMinutes":10 for RESERVE; "reservationId":"R1" for CONFIRM/RELEASE).`,
-    `Bounds: 1-2 warehouses, <=2 holidays, 1-4 events, transformId MUST stay "${propertyId}"${propertyId === "warehouse_reversal" ? " (requires 2 warehouses)" : ""}.`,
+    `Call apply_patch (kind "search_replace") on ${targetFile} with expected_sha256 "${stubHash}". Do NOT only print JSON in chat.`,
+    `Set search to the EXACT single line: ${marker}`,
+    `Set replace to ONE valid JSON object (no markdown fences) with ONLY keys {"warehouses", "holidays", "events", "transformId"} (NO expected output field).`,
+    `Schema: warehouses=[{"id":"WH-A","initialStock":1,"cutoffMinuteUtc":600}] (1-2, stock 1..2); holidays=[] or [{"id":"HOL1","startMinuteUtc":590,"endMinuteUtc":610,"warehouseIds":["WH-A"]}] (<=2); events=[{"eventId":"e1","kind":"ALLOCATE"|"RESERVE"|"CONFIRM_RESERVATION"|"RELEASE_RESERVATION"|"CANCEL"|"RESTOCK"|"EXPIRE_RESERVATIONS","orderId":"O1","quantity":1,"eventMinuteUtc":599|600|601}] (1-4, qty 1..2; add "reservationId":"RES1","ttlMinutes":10 for RESERVE; "reservationId":"RES1" for CONFIRM/RELEASE).`,
+    `Bounds: transformId MUST be "${propertyId}"${propertyId === "warehouse_reversal" ? " (requires 2 warehouses)" : ""}.`,
     `Target untested transition: ${obligation.pair} (boundary=${obligation.boundary}, stockBucket=${obligation.stockBucket}, fields=${obligation.observedFields.join(",")}).`,
     `Missing evidence: ${obligation.missingEvidence}`,
-    `Exact current file content of ${targetFile} (copy verbatim into search):\n${stubContent}`,
   ].join("\n");
   return { stubContent, prompt };
 }
@@ -1687,7 +1679,7 @@ function buildTirionShiftPromptAndStub(
   const prompt = [
     `Call apply_patch (kind "search_replace") on ${targetFile} with expected_sha256 "${stubHash}".`,
     `Set search to the EXACT single line: ${marker}`,
-    `Set replace to a valid test("...", () => { ... }); block (do NOT repeat imports; call functions via targetModule.<name>; use complete TypeScript object literals matching the parameter types; no .skip, no as any, no empty catch).`,
+    `Set replace to a valid test("...", () => { ... }); block (ESM only: do NOT call require(), do NOT repeat imports or redeclare targetModule; call functions via targetModule.<name>; use assert.deepEqual for objects/arrays; use complete TypeScript object literals matching parameter types; no .skip, no as any, no empty catch).`,
     propertyGuidance,
     `Exact current file content of ${targetFile}:\n${stubContent}`,
     `Source context (${site.relPath}:${startLine}-${endLine}):\n${snippet}`,
