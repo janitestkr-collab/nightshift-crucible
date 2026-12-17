@@ -582,17 +582,32 @@ export function buildTirionWitnessPromptAndStub(
   readonly stubContent: string;
   readonly prompt: string;
 } {
-  const marker = '{"replace":"ME"}';
+  const marker = "__WITNESS_BODY__";
   const stubContent = `${marker}\n`;
   const stubHash = createHash("sha256").update(stubContent, "utf8").digest("hex");
+  const sampleObj = {
+    warehouses:
+      propertyId === "warehouse_reversal"
+        ? [
+            { id: "WH-A", initialStock: 1, cutoffMinuteUtc: 600 },
+            { id: "WH-B", initialStock: 1, cutoffMinuteUtc: 600 },
+          ]
+        : [{ id: "WH-A", initialStock: 1, cutoffMinuteUtc: 600 }],
+    holidays: [],
+    events: [{ eventId: "e1", kind: "ALLOCATE", orderId: "O1", quantity: 1, eventMinuteUtc: 599 }],
+    transformId: propertyId,
+  };
+  const exampleReplace = JSON.stringify(JSON.stringify(sampleObj));
   const prompt = [
-    `Call apply_patch (kind "search_replace") on ${targetFile} with expected_sha256 "${stubHash}". Do NOT only print JSON in chat.`,
-    `Set search to the EXACT single line: ${marker}`,
-    `Set replace to ONE valid JSON object (no markdown fences) with ONLY keys {"warehouses", "holidays", "events", "transformId"} (NO expected output field).`,
-    `Schema: warehouses=[{"id":"WH-A","initialStock":1,"cutoffMinuteUtc":600}] (1-2, stock 1..2); holidays=[] or [{"id":"HOL1","startMinuteUtc":590,"endMinuteUtc":610,"warehouseIds":["WH-A"]}] (<=2); events=[{"eventId":"e1","kind":"ALLOCATE"|"RESERVE"|"CONFIRM_RESERVATION"|"RELEASE_RESERVATION"|"CANCEL"|"RESTOCK"|"EXPIRE_RESERVATIONS","orderId":"O1","quantity":1,"eventMinuteUtc":599|600|601}] (1-4, qty 1..2; add "reservationId":"RES1","ttlMinutes":10 for RESERVE; "reservationId":"RES1" for CONFIRM/RELEASE).`,
-    `Bounds: transformId MUST be "${propertyId}"${propertyId === "warehouse_reversal" ? " (requires 2 warehouses)" : ""}.`,
+    `Call apply_patch on ${targetFile} with expected_sha256 "${stubHash}" and kind "search_replace".`,
+    `CRITICAL: Both "search" and "replace" in apply_patch MUST be JSON STRINGS (quoted text with inner double quotes escaped as \\"). NEVER pass a raw JSON object/map for "search" or "replace".`,
+    `Set "search" to "${marker}".`,
+    `Set "replace" to a JSON-encoded string whose decoded text has ONLY keys {"warehouses","holidays","events","transformId"} (NO expected output).`,
+    `Format-only example (change the events to actually trigger the target transition below; do NOT blindly copy ALLOCATE): ${exampleReplace}`,
+    `Allowed event kinds: ALLOCATE, RESERVE (add reservationId, ttlMinutes:10), CONFIRM_RESERVATION (add reservationId), RELEASE_RESERVATION (add reservationId), CANCEL, RESTOCK, EXPIRE_RESERVATIONS.`,
+    `Bounds: 1-2 warehouses (initialStock 1..2, cutoffMinuteUtc 600), <=2 holidays, 1-4 events (quantity 1..2, eventMinuteUtc 599|600|601), transformId MUST be "${propertyId}".`,
     `Target untested transition: ${obligation.pair} (boundary=${obligation.boundary}, stockBucket=${obligation.stockBucket}, fields=${obligation.observedFields.join(",")}).`,
-    `Missing evidence: ${obligation.missingEvidence}`,
+    `Call apply_patch ONCE. As soon as apply_patch succeeds, STOP calling tools and reply "Done."`,
   ].join("\n");
   return { stubContent, prompt };
 }
@@ -1678,10 +1693,11 @@ function buildTirionShiftPromptAndStub(
     : `Property focus: ${propertyId}. Write one focused TypeScript node:test (<=40 lines) calling targetModule.<fn>(...) using assert.equal/assert.deepEqual. It must pass on the clean base and fail with AssertionError if line ${site.line} mutates ${JSON.stringify(site.originalText)} -> ${JSON.stringify(site.replacementText)} (${site.kind}).`;
   const prompt = [
     `Call apply_patch (kind "search_replace") on ${targetFile} with expected_sha256 "${stubHash}".`,
-    `Set search to the EXACT single line: ${marker}`,
-    `Set replace to a valid test("...", () => { ... }); block (ESM only: do NOT call require(), do NOT repeat imports or redeclare targetModule; call functions via targetModule.<name>; use assert.deepEqual for objects/arrays; use complete TypeScript object literals matching parameter types; no .skip, no as any, no empty catch).`,
+    `Set "search" to the exact single line: ${marker}`,
+    `The 3 ESM imports (test, assert, targetModule from "${relImport}") are ALREADY on lines 1-3 of ${targetFile}.`,
+    `Your "replace" string MUST start directly with test( — NEVER write any import line, NEVER call require(), NEVER redeclare test/assert/targetModule (duplicate imports fail tsc).`,
+    `Call functions via targetModule.<name>, use single quotes inside TS code, use assert.deepEqual for objects/arrays, provide complete object literals, and avoid .skip, as any, or empty catch.`,
     propertyGuidance,
-    `Exact current file content of ${targetFile}:\n${stubContent}`,
     `Source context (${site.relPath}:${startLine}-${endLine}):\n${snippet}`,
   ].join("\n");
   return { stubContent, prompt };
