@@ -13,7 +13,7 @@ import {
   executeItemThroughOmegaCrew,
   type ItemWorkflowPayload,
 } from "../src/crucible/crew.js";
-import { CrucibleLedger, computeItemId, type LedgerEvent } from "../src/crucible/ledger.js";
+import { CrucibleLedger, canonicalHash, computeIdempotencyKey, computeItemId, type LedgerEvent } from "../src/crucible/ledger.js";
 import { buildMorningReportModel, renderMorningReportHtml } from "../src/crucible/morning-report.js";
 import { buildJudgeQueue, buildShiftQueue } from "../src/crucible/runner.js";
 import { listDefaultBaselineTests, verifyCandidate, type VerificationPlan } from "../src/crucible/verifier.js";
@@ -310,4 +310,292 @@ test("Morning Report timing: separates activeWorkSec vs downtimeSec and processR
   assert.ok(html.includes("1m 0s downtime"), "Downtime should render separately from active work");
   assert.ok(html.includes("1 Restart"), "Process restarts must not be labeled as Kills");
   assert.ok(!html.includes("1 Kill"), "Must not label RUN_RESUME as Kill");
+});
+
+test("Shift resume rehydration: SQLite ledger preserves all 4+ priorKilledSiteIds and tirionPatchAttempts across kill/resume without 3-item cap or 0/0 reset", async () => {
+  const baseSha = getHeadSha();
+  fs.mkdirSync(TMP_PARENT, { recursive: true });
+  const tmpDir = fs.mkdtempSync(path.join(TMP_PARENT, "crucible-resume-"));
+  const runId = `resm-${randomUUID().slice(0, 8)}`;
+  const dbPath = path.join(tmpDir, `crucible-${runId}.db`);
+  const jsonlPath = path.join(tmpDir, `${runId}.jsonl`);
+
+  try {
+    const { survivedJudgeSite, allSites } = discoverRepresentativeJudgeSites(ROOT_DIR);
+    // Pick 4 distinct sites in lines 1-45 of src/domain/schedule.ts that are genuinely killed by the full default baseline suite
+    const candidatePriorSites = allSites
+      .filter((s) => s.siteId !== survivedJudgeSite.siteId && s.line <= 45)
+      .slice(0, 4);
+    assert.equal(candidatePriorSites.length, 4, "Expected at least 4 distinct baseline-killed sites in schedule.ts lines 1-45");
+
+    const { workflowHash } = buildStaticCrucibleWorkflowDefinition();
+    const queue = [
+      ...candidatePriorSites.map((site, idx) => ({
+        itemId: computeItemId(baseSha, "mutation", site.siteId, `resm-killed-${idx}`, CRUCIBLE_POLICY_HASH),
+        idx,
+        kind: "mutation" as const,
+        targetKey: site.siteId,
+        payload: {
+          itemId: computeItemId(baseSha, "mutation", site.siteId, `resm-killed-${idx}`, CRUCIBLE_POLICY_HASH),
+          itemIdx: idx,
+          kind: "mutation",
+          site,
+          candidateMode: "tirion_live",
+        } as Record<string, unknown>,
+      })),
+      {
+        itemId: computeItemId(baseSha, "mutation", "prior-tirion-attempt", "resm-patch-1", CRUCIBLE_POLICY_HASH),
+        idx: 4,
+        kind: "mutation" as const,
+        targetKey: "prior-tirion-attempt",
+        payload: {
+          itemId: computeItemId(baseSha, "mutation", "prior-tirion-attempt", "resm-patch-1", CRUCIBLE_POLICY_HASH),
+          itemIdx: 4,
+          kind: "mutation",
+          site: survivedJudgeSite,
+          candidateMode: "tirion_live",
+        } as Record<string, unknown>,
+      },
+      {
+        itemId: computeItemId(baseSha, "mutation", survivedJudgeSite.siteId, "resm-resumed-shift", CRUCIBLE_POLICY_HASH),
+        idx: 5,
+        kind: "mutation" as const,
+        targetKey: survivedJudgeSite.siteId,
+        payload: {
+          itemId: computeItemId(baseSha, "mutation", survivedJudgeSite.siteId, "resm-resumed-shift", CRUCIBLE_POLICY_HASH),
+          itemIdx: 5,
+          kind: "mutation",
+          site: survivedJudgeSite,
+          candidateMode: "tirion_live",
+        } as Record<string, unknown>,
+      },
+      {
+        itemId: computeItemId(baseSha, "mutation", survivedJudgeSite.siteId, "resm-resumed-verify", CRUCIBLE_POLICY_HASH),
+        idx: 6,
+        kind: "mutation" as const,
+        targetKey: survivedJudgeSite.siteId,
+        payload: {
+          itemId: computeItemId(baseSha, "mutation", survivedJudgeSite.siteId, "resm-resumed-verify", CRUCIBLE_POLICY_HASH),
+          itemIdx: 6,
+          kind: "mutation",
+          site: survivedJudgeSite,
+          candidateMode: "legit_kill",
+        } as Record<string, unknown>,
+      },
+    ];
+
+    // Epoch 1: persist 4 confirmed killed scout results + 1 tirionAttempt patch result, then close (simulating hard kill)
+    const ledger1 = new CrucibleLedger(dbPath);
+    try {
+      const acq1 = ledger1.acquireOrResumeRun({
+        runId,
+        mode: "shift",
+        baseSha,
+        workflowHash,
+        policyHash: CRUCIBLE_POLICY_HASH,
+        initialInput: { runId, mode: "shift" },
+        queue,
+        monoElapsedS: 0,
+      });
+
+      for (let i = 0; i < 4; i += 1) {
+        const site = candidatePriorSites[i];
+        const q = queue[i];
+        const inpHash = canonicalHash({ itemId: q.itemId, siteId: site.siteId });
+        const key = computeIdempotencyKey(runId, q.itemId, "scout", inpHash);
+        const out = { kind: "mutation", siteId: site.siteId, scoutStatus: "killed", stageExecuted: true };
+        const outHash = canonicalHash(out);
+        ledger1.recordIntent({
+          runId,
+          epoch: acq1.epoch,
+          baseSha,
+          workflowHash,
+          policyHash: CRUCIBLE_POLICY_HASH,
+          itemId: q.itemId,
+          step: "scout",
+          nextStep: "plan",
+          inputHash: inpHash,
+          key,
+          artifactDir: tmpDir,
+          monoElapsedS: 0.1 * (i + 1),
+        });
+        ledger1.commitStepDoneAtomic({
+          runId,
+          epoch: acq1.epoch,
+          baseSha,
+          workflowHash,
+          policyHash: CRUCIBLE_POLICY_HASH,
+          itemId: q.itemId,
+          step: "scout",
+          nextStep: null,
+          inputHash: inpHash,
+          key,
+          effectKind: "mutation_eval",
+          terminalStatus: "DONE",
+          queueState: "DONE",
+          omegaCheckpoint: { id: `cp-scout-${i}`, phase: "after_superstep", completedNodeIds: ["scout"] },
+          output: out,
+          outputHash: outHash,
+          artifactPath: null,
+          elapsedMs: 10,
+          monoElapsedS: 0.1 * (i + 1),
+        });
+      }
+
+      // Item 4: persist 1 Tirion patch attempt
+      const patchQ = queue[4];
+      const patchInpHash = canonicalHash({ itemId: patchQ.itemId, step: "patch" });
+      const patchKey = computeIdempotencyKey(runId, patchQ.itemId, "patch", patchInpHash);
+      const patchOut = { stageExecuted: true, stageStatus: "EXECUTED", isCodePatch: true, tirionAttempt: true };
+      ledger1.recordIntent({
+        runId,
+        epoch: acq1.epoch,
+        baseSha,
+        workflowHash,
+        policyHash: CRUCIBLE_POLICY_HASH,
+        itemId: patchQ.itemId,
+        step: "patch",
+        nextStep: "verify",
+        inputHash: patchInpHash,
+        key: patchKey,
+        artifactDir: tmpDir,
+        monoElapsedS: 0.5,
+      });
+      ledger1.commitStepDoneAtomic({
+        runId,
+        epoch: acq1.epoch,
+        baseSha,
+        workflowHash,
+        policyHash: CRUCIBLE_POLICY_HASH,
+        itemId: patchQ.itemId,
+        step: "patch",
+        nextStep: null,
+        inputHash: patchInpHash,
+        key: patchKey,
+        effectKind: "tirion_patch",
+        terminalStatus: "DONE",
+        queueState: "DONE",
+        omegaCheckpoint: { id: "cp-patch-4", phase: "after_superstep", completedNodeIds: ["patch"] },
+        output: patchOut,
+        outputHash: canonicalHash(patchOut),
+        artifactPath: null,
+        elapsedMs: 15,
+        monoElapsedS: 0.5,
+      });
+
+      // Simulate abrupt OS hard-kill (status remains RUNNING with a dead PID) before closing epoch 1
+      ledger1.close();
+      const rawDb = new DatabaseSync(dbPath);
+      rawDb.exec(`UPDATE runs SET active_pid = 999999 WHERE run_id = '${runId}';`);
+      rawDb.close();
+    } finally {
+      try {
+        ledger1.close();
+      } catch {
+        // already closed above
+      }
+    }
+
+    // Epoch 2 (fresh process/ledger): verify ALL 4 prior kills + 1 patch attempt rehydrate cleanly (never 3/0 or 0/0)
+    const ledger2 = new CrucibleLedger(dbPath);
+    try {
+      const acq2 = ledger2.acquireOrResumeRun({
+        runId,
+        mode: "shift",
+        baseSha,
+        workflowHash,
+        policyHash: CRUCIBLE_POLICY_HASH,
+        initialInput: { runId, mode: "shift" },
+        queue,
+        monoElapsedS: 0,
+      });
+      assert.equal(acq2.resumed, true);
+      assert.equal(acq2.epoch, 2);
+
+      const rehydrated = ledger2.rehydrateRunProgress(runId);
+      assert.equal(rehydrated.confirmedKilledSiteIds.length, 4, "Must preserve all 4 prior killed sites without 3-item cap");
+      for (const s of candidatePriorSites) {
+        assert.ok(rehydrated.confirmedKilledSiteIds.includes(s.siteId), `Missing rehydrated siteId ${s.siteId}`);
+      }
+      assert.equal(rehydrated.tirionPatchAttempts, 1, "Must preserve tirionPatchAttempts=1 across resume");
+
+      const items = ledger2.getQueueItems(runId);
+
+      // Item 5 (shift mode with maxTirionPatches=1): MUST hit tirion_patch_budget_reached without invoking Tirion!
+      const shiftRes = await executeItemThroughOmegaCrew(
+        {
+          runId,
+          mode: "shift",
+          epoch: acq2.epoch,
+          baseSha,
+          repoDir: ROOT_DIR,
+          tmpParentDir: tmpDir,
+          stateDir: tmpDir,
+          jsonlPath,
+          ledger: ledger2,
+          runStartMonoMs: performance.now(),
+          crashHook: null,
+          useOllama: false,
+          useTirion: true,
+          maxTirionPatches: 1,
+          // Deliberately pass 0 from caller to prove SQLite rehydration prevents 1 -> 0 reset inside crew too
+          getTirionPatchAttempts: () => 0,
+        },
+        items[5]
+      );
+      assert.equal(shiftRes.outcome.triageRationale, "tirion_patch_budget_reached");
+      assert.equal(shiftRes.outcome.tirionAttempt, false);
+      assert.equal(shiftRes.outcome.patchSkipped, true);
+
+      // Item 6 (verify step with empty ctx.priorKilledSiteIds): MUST rehydrate ALL 4 prior killed sites from SQLite!
+      const verifyRes = await executeItemThroughOmegaCrew(
+        {
+          runId,
+          mode: "judge",
+          epoch: acq2.epoch,
+          baseSha,
+          repoDir: ROOT_DIR,
+          tmpParentDir: tmpDir,
+          stateDir: tmpDir,
+          jsonlPath,
+          ledger: ledger2,
+          runStartMonoMs: performance.now(),
+          crashHook: null,
+          priorKilledSiteIds: [],
+        },
+        items[6]
+      );
+      assert.equal(verifyRes.finalState, "DONE", `Expected resumed verify DONE, got ${JSON.stringify(verifyRes.outcome)}`);
+      assert.equal(verifyRes.outcome.priorKilledCheckedCount, 4, "Gate 3 must check all 4 persisted priorKilledSiteIds");
+    } finally {
+      ledger2.close();
+    }
+  } finally {
+    deleteCandidateBranches(runId.slice(0, 12));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Judge console summary prints repo-relative jsonlPath without local drive letters", () => {
+  const runId = `relpath-${randomUUID().slice(0, 8)}`;
+  fs.mkdirSync(TMP_PARENT, { recursive: true });
+  const tmpStateDir = fs.mkdtempSync(path.join(TMP_PARENT, "crucible-relpath-"));
+  const runnerJs = path.join(ROOT_DIR, "dist", "src", "crucible", "runner.js");
+  try {
+    const res = spawnSync(
+      process.execPath,
+      [runnerJs, "judge", "--run-id", runId, "--items", "1", "--state-dir", tmpStateDir],
+      { cwd: ROOT_DIR, encoding: "utf8", timeout: 120_000, windowsHide: true }
+    );
+    assert.equal(res.status, 0, `judge runner failed: ${res.stderr}\n${res.stdout}`);
+    const jsonStart = res.stdout.indexOf("{");
+    assert.ok(jsonStart >= 0, `Expected JSON summary in stdout, got: ${res.stdout}`);
+    const summary = JSON.parse(res.stdout.slice(jsonStart)) as { jsonlPath?: string };
+    assert.equal(summary.jsonlPath, `runs/${runId}.jsonl`);
+    assert.ok(!/^[A-Za-z]:[/\\]/.test(String(summary.jsonlPath ?? "")), "Console jsonlPath must not be absolute");
+  } finally {
+    deleteCandidateBranches(runId.slice(0, 12));
+    fs.rmSync(path.join(ROOT_DIR, "runs", `${runId}.jsonl`), { force: true });
+    fs.rmSync(tmpStateDir, { recursive: true, force: true });
+  }
 });

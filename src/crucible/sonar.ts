@@ -205,10 +205,16 @@ interface RawMeasuresResponse {
     readonly analysisId?: string;
     readonly measures?: ReadonlyArray<{
       readonly metric?: string;
-      readonly value?: string;
-      readonly period?: { readonly value?: string };
+      readonly value?: string | number | null;
+      readonly period?: { readonly value?: string | number | null };
     }>;
   };
+}
+
+function normalizeNonEmptyString(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 function normalizeGateStatus(raw: string | undefined, ignoredConditions: boolean, conditionCount: number): SonarGateStatus {
@@ -226,17 +232,33 @@ function normalizeGateStatus(raw: string | undefined, ignoredConditions: boolean
   return "NOT_COMPUTED";
 }
 
-function parseNumericMeasure(raw: string | undefined): number | null {
-  if (raw === undefined || raw === "") return null;
-  const n = Number(raw);
+function parseStringMeasure(raw: unknown): string | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) ? String(raw) : null;
+  }
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function parseNumericMeasure(raw: unknown): number | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) ? raw : null;
+  }
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return null;
+  const n = Number(trimmed);
   return Number.isFinite(n) ? n : null;
 }
 
 function extractMeasures(res: RawMeasuresResponse): SonarMeasuresSummary {
-  const map = new Map<string, string>();
+  const map = new Map<string, unknown>();
   for (const m of res.component?.measures ?? []) {
     if (!m.metric) continue;
-    const val = m.period?.value ?? m.value;
+    const val = m.period !== undefined && "value" in m.period ? m.period.value : m.value;
     if (val !== undefined) {
       map.set(m.metric, val);
     }
@@ -246,7 +268,7 @@ function extractMeasures(res: RawMeasuresResponse): SonarMeasuresSummary {
     newDuplicatedLinesDensity: parseNumericMeasure(map.get("new_duplicated_lines_density")),
     newBugs: parseNumericMeasure(map.get("new_bugs")),
     newVulnerabilities: parseNumericMeasure(map.get("new_vulnerabilities")),
-    newMaintainabilityRating: map.get("new_maintainability_rating") ?? null,
+    newMaintainabilityRating: parseStringMeasure(map.get("new_maintainability_rating")),
     newLines: parseNumericMeasure(map.get("new_lines")),
   };
 }
@@ -382,7 +404,7 @@ export async function evaluateSonarPromotionGate(params: EvaluateSonarGateParams
     readonly analysisId: string | null;
     readonly analyzedSha: string | null;
     readonly analysisUtc: string | null;
-    readonly isSynthesizedPrId: boolean;
+    readonly bindingError: string | null;
   }> => {
     const analysesRes = await sonarGetJson<RawAnalysesResponse>(
       config,
@@ -391,12 +413,26 @@ export async function evaluateSonarPromotionGate(params: EvaluateSonarGateParams
       fetchImpl
     );
     const latestAnalysis = analysesRes.analyses?.[0];
-    let analysisId = latestAnalysis?.key ?? null;
-    let analyzedSha = latestAnalysis?.revision ?? null;
-    let analysisUtc = latestAnalysis?.date ?? null;
-    let isSynthesizedPrId = false;
 
-    if (config.pullRequest && (!analyzedSha || !analysisId)) {
+    // Require ONE single real analysis record containing BOTH real analysisId AND commit SHA.
+    // Never stitch analysis A (missing SHA) with PR analysis B (candidate SHA), and never synthesize IDs from dates.
+    if (latestAnalysis !== undefined) {
+      const analysisId = normalizeNonEmptyString(latestAnalysis.key);
+      const analyzedSha = normalizeNonEmptyString(latestAnalysis.revision);
+      const analysisUtc = normalizeNonEmptyString(latestAnalysis.date);
+      if (!analysisId || !analyzedSha) {
+        return {
+          analysisId: null,
+          analyzedSha: null,
+          analysisUtc,
+          bindingError:
+            "Latest Sonar project_analyses record is incomplete (must provide both non-empty real analysisId and commit revision SHA in the same record; refusing to mix records).",
+        };
+      }
+      return { analysisId, analyzedSha, analysisUtc, bindingError: null };
+    }
+
+    if (config.pullRequest) {
       const prListRes = await sonarGetJson<RawPullRequestsResponse>(
         config,
         "/api/project_pull_requests/list",
@@ -404,21 +440,30 @@ export async function evaluateSonarPromotionGate(params: EvaluateSonarGateParams
         fetchImpl
       );
       const matchedPr = (prListRes.pullRequests ?? []).find((pr) => String(pr.key ?? "") === config.pullRequest);
-      if (matchedPr) {
-        analyzedSha = analyzedSha ?? matchedPr.commit?.sha ?? null;
-        analysisUtc = analysisUtc ?? matchedPr.analysisDate ?? null;
-        if (!analysisId) {
-          if (matchedPr.analysisId) {
-            analysisId = matchedPr.analysisId;
-          } else if (matchedPr.analysisDate) {
-            analysisId = `pr-${matchedPr.key}-${matchedPr.analysisDate}`;
-            isSynthesizedPrId = true;
-          }
-        }
+      if (!matchedPr) {
+        return {
+          analysisId: null,
+          analyzedSha: null,
+          analysisUtc: null,
+          bindingError: `Matching Sonar pullRequest record (${config.pullRequest}) not found.`,
+        };
       }
+      const analysisId = normalizeNonEmptyString(matchedPr.analysisId);
+      const analyzedSha = normalizeNonEmptyString(matchedPr.commit?.sha);
+      const analysisUtc = normalizeNonEmptyString(matchedPr.analysisDate);
+      if (!analysisId || !analyzedSha) {
+        return {
+          analysisId: null,
+          analyzedSha: null,
+          analysisUtc,
+          bindingError:
+            "Sonar pullRequest record is missing a real non-empty analysisId or commit SHA (date-synthesized IDs are forbidden).",
+        };
+      }
+      return { analysisId, analyzedSha, analysisUtc, bindingError: null };
     }
 
-    return { analysisId, analyzedSha, analysisUtc, isSynthesizedPrId };
+    return { analysisId: null, analyzedSha: null, analysisUtc: null, bindingError: null };
   };
 
   try {
@@ -428,10 +473,9 @@ export async function evaluateSonarPromotionGate(params: EvaluateSonarGateParams
     const analyzedSha = snapBefore.analyzedSha;
     const analysisUtc = snapBefore.analysisUtc;
 
-    const gateQuery: Record<string, string> =
-      analysisId && !snapBefore.isSynthesizedPrId
-        ? { analysisId }
-        : { projectKey: config.projectKey, ...refQuery };
+    const gateQuery: Record<string, string> = analysisId
+      ? { analysisId }
+      : { projectKey: config.projectKey, ...refQuery };
 
     const [gateRes, issues, hotspotsRes, measuresRes] = await Promise.all([
       sonarGetJson<RawQualityGateResponse>(
@@ -489,6 +533,12 @@ export async function evaluateSonarPromotionGate(params: EvaluateSonarGateParams
         );
       }
     }
+    if (snapBefore.bindingError) {
+      reasons.push(snapBefore.bindingError);
+    }
+    if (snapAfter.bindingError && snapAfter.bindingError !== snapBefore.bindingError) {
+      reasons.push(snapAfter.bindingError);
+    }
     if (!analysisId) {
       reasons.push("Missing SonarQube Cloud analysisId binding.");
     } else {
@@ -497,15 +547,21 @@ export async function evaluateSonarPromotionGate(params: EvaluateSonarGateParams
           `Inconsistent Sonar analysisId across requests (before=${analysisId}@${analyzedSha ?? "null"}, after=${snapAfter.analysisId ?? "null"}@${snapAfter.analyzedSha ?? "null"}).`
         );
       }
-      if (gateRes.projectStatus?.analysisId && gateRes.projectStatus.analysisId !== analysisId) {
-        reasons.push(
-          `Quality Gate response analysisId (${gateRes.projectStatus.analysisId}) does not match expected analysisId (${analysisId}).`
-        );
+      if (gateRes.projectStatus?.analysisId !== undefined) {
+        const gateAnalysisId = normalizeNonEmptyString(gateRes.projectStatus.analysisId);
+        if (gateAnalysisId !== analysisId) {
+          reasons.push(
+            `Quality Gate response analysisId (${gateAnalysisId ?? "empty"}) does not match expected analysisId (${analysisId}).`
+          );
+        }
       }
-      if (measuresRes.component?.analysisId && measuresRes.component.analysisId !== analysisId) {
-        reasons.push(
-          `Measures response analysisId (${measuresRes.component.analysisId}) does not match expected analysisId (${analysisId}).`
-        );
+      if (measuresRes.component?.analysisId !== undefined) {
+        const measuresAnalysisId = normalizeNonEmptyString(measuresRes.component.analysisId);
+        if (measuresAnalysisId !== analysisId) {
+          reasons.push(
+            `Measures response analysisId (${measuresAnalysisId ?? "empty"}) does not match expected analysisId (${analysisId}).`
+          );
+        }
       }
     }
     if (!analyzedSha) {

@@ -1454,6 +1454,14 @@ export async function executeItemThroughOmegaCrew(
                   elapsedMs: diskReceipt.elapsedMs,
                   monoElapsedS: monoElapsedS(),
                 });
+                if (
+                  step === "scout" &&
+                  diskReceipt.output.scoutStatus === "killed" &&
+                  typeof diskReceipt.output.siteId === "string" &&
+                  ctx.onConfirmedKilledSite
+                ) {
+                  ctx.onConfirmedKilledSite(diskReceipt.output.siteId);
+                }
                 const termStatus: "DONE" | "REJECTED" | "QUARANTINED" =
                   diskReceipt.output.halted === true
                     ? ((diskReceipt.output.haltStatus as "REJECTED" | "QUARANTINED") ?? "REJECTED")
@@ -1483,6 +1491,7 @@ export async function executeItemThroughOmegaCrew(
             // External Tirion side-effect status is ambiguous -> quarantine without re-invoking
             const qOut: Record<string, unknown> = {
               ...frozenInput,
+              tirionAttempt: true,
               halted: true,
               haltStatus: "QUARANTINED",
               haltReason: "Ambiguous partial external Tirion invocation detected on resume; quarantined without replay.",
@@ -1759,7 +1768,11 @@ export async function executeItemThroughOmegaCrew(
 
     const site = payload.site!;
     if (ctx.mode === "shift" || (ctx.useTirion && payload.candidateMode === "tirion_live")) {
-      const currentAttempts = ctx.getTirionPatchAttempts ? ctx.getTirionPatchAttempts() : 0;
+      const persistedAttempts = ctx.ledger.rehydrateRunProgress(ctx.runId).tirionPatchAttempts;
+      const currentAttempts = Math.max(
+        persistedAttempts,
+        ctx.getTirionPatchAttempts ? ctx.getTirionPatchAttempts() : 0
+      );
       if (ctx.maxTirionPatches !== undefined && currentAttempts >= ctx.maxTirionPatches) {
         return {
           output: {
@@ -1883,8 +1896,10 @@ export async function executeItemThroughOmegaCrew(
     const site = payload.site!;
     const changes = (inp.changes as CandidateChange[]) ?? [];
     const allowedPaths = (inp.allowedPaths as string[]) ?? [];
+    const persistedKilledSiteIds = ctx.ledger.rehydrateRunProgress(ctx.runId).confirmedKilledSiteIds;
     const priorKilledSiteIds = Array.from(
       new Set([
+        ...persistedKilledSiteIds,
         ...(ctx.priorKilledSiteIds ?? []),
         ...(payload.priorKilledSiteIds ?? []),
       ])
@@ -2020,10 +2035,14 @@ export async function executeItemThroughOmegaCrew(
     });
 
     if (sonarConfig !== null) {
+      const realAnalysisId = typeof sonarEval.binding.analysisId === "string" ? sonarEval.binding.analysisId.trim() : "";
+      const isDateSynthesizedId = /^pr-[^-]+-\d{4}-\d{2}-\d{2}/i.test(realAnalysisId);
       const bindingMatchesCandidate =
+        sonarEval.binding.baseSha === ctx.baseSha &&
         sonarEval.binding.headSha === candidateHeadSha &&
         sonarEval.binding.analyzedSha === candidateHeadSha &&
-        Boolean(sonarEval.binding.analysisId) &&
+        realAnalysisId.length > 0 &&
+        !isDateSynthesizedId &&
         candidateHeadSha !== ctx.baseSha;
       const gatePassed = Boolean(inp.verified) && mainMatchesBase && sonarEval.promoted && bindingMatchesCandidate;
       if (!gatePassed) {

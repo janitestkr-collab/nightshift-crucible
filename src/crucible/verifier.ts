@@ -119,19 +119,20 @@ export function countChangedLines(oldText: string, newText: string): { readonly 
 function extractTopLevelFunctions(sourceText: string, fileName: string): Map<string, string> {
   const sf = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.ES2022, true);
   const fns = new Map<string, string>();
+  const normalizeEol = (s: string): string => s.replace(/\r\n/g, "\n");
   const visit = (node: ts.Node): void => {
     if (ts.isFunctionDeclaration(node) && node.name !== undefined) {
-      fns.set(node.name.text, sourceText.slice(node.getStart(sf), node.getEnd()));
+      fns.set(node.name.text, normalizeEol(sourceText.slice(node.getStart(sf), node.getEnd())));
     } else if (ts.isClassDeclaration(node) && node.name !== undefined) {
       for (const member of node.members) {
         if (ts.isMethodDeclaration(member) && ts.isIdentifier(member.name)) {
-          fns.set(`${node.name.text}.${member.name.text}`, sourceText.slice(member.getStart(sf), member.getEnd()));
+          fns.set(`${node.name.text}.${member.name.text}`, normalizeEol(sourceText.slice(member.getStart(sf), member.getEnd())));
         }
       }
     } else if (ts.isVariableStatement(node)) {
       for (const decl of node.declarationList.declarations) {
         if (ts.isIdentifier(decl.name) && decl.initializer !== undefined && (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer))) {
-          fns.set(decl.name.text, sourceText.slice(decl.getStart(sf), decl.getEnd()));
+          fns.set(decl.name.text, normalizeEol(sourceText.slice(decl.getStart(sf), decl.getEnd())));
         }
       }
     }
@@ -686,6 +687,7 @@ export function verifyCandidate(
     }
 
     // 3c. Full suite + 2x unseen-seed property suite + zero kill loss
+    let priorKilledCheckedCount = 0;
     if (integrityReasons.length === 0) {
       const allCandTests = [...baselineTests, ...addedTestFiles.map((a) => normalizeRel(a.relPath))];
       const allCandJs = allCandTests.map((t) => path.join(tmpWork, "dist", t.replace(/\.ts$/, ".js")));
@@ -731,6 +733,7 @@ export function verifyCandidate(
       }
 
       if (sitesToReverify.size > 0) {
+        priorKilledCheckedCount = sitesToReverify.size;
         const cOpts = loadProjectCompilerOptions(tmpWork);
         const targetPaths = Array.from(new Set(Array.from(sitesToReverify.values()).map((s) => path.join(tmpWork, s.relPath))));
         const prog = ts.createProgram(targetPaths, cOpts);
@@ -750,8 +753,7 @@ export function verifyCandidate(
       reasons: integrityReasons,
       metrics: {
         baselineTestCount: baselineTests.length,
-        priorKilledCheckedCount:
-          (plan.baselineKilledSites?.length ?? 0) + (plan.priorKilledSiteIds?.length ?? 0),
+        priorKilledCheckedCount,
       },
     };
     if (!gates.FIX_INTEGRITY.passed) return finish(false, "FIX_INTEGRITY", integrityReasons);

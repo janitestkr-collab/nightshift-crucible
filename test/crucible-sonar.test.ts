@@ -676,3 +676,175 @@ test("Sonar 9/9: gate stage in Omega crew requires real candidateHeadSha !== bas
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("Sonar analysis binding: rejects mixed analysis A (no SHA) + PR analysis B (candidate SHA) and date-only PR ID synthesis", async () => {
+  const baseSha = "888eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee0";
+  const headSha = "888eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+  const healthy = makeHealthyHandler(headSha, "AX-A");
+
+  // 1) Mixed PR/analysis: analyses[0] has key "AX-A" with missing revision, PR list has analysisId "AX-B" with headSha -> MUST BLOCK
+  await withLoopbackSonarServer((pathname, params, auth) => {
+    if (pathname === "/api/project_analyses/search") {
+      return {
+        body: {
+          analyses: [{ key: "AX-A", date: "2026-12-17T06:00:00+0000" }],
+        },
+      };
+    }
+    if (pathname === "/api/project_pull_requests/list") {
+      return {
+        body: {
+          pullRequests: [
+            {
+              key: "42",
+              branch: "test/mixed",
+              base: "main",
+              analysisDate: "2026-12-17T06:05:00+0000",
+              analysisId: "AX-B",
+              commit: { sha: headSha },
+              status: { qualityGateStatus: "OK" },
+            },
+          ],
+        },
+      };
+    }
+    return healthy(pathname, params, auth);
+  }, async (baseUrl) => {
+    const res = await evaluateSonarPromotionGate({
+      config: makeConfig(baseUrl, { pullRequest: "42", branch: undefined }),
+      baseSha,
+      expectedHeadSha: headSha,
+      currentBaseSha: baseSha,
+    });
+    assert.equal(res.promoted, false);
+    assert.equal(res.status, "BLOCKED");
+    assert.equal(res.binding.analysisId, null);
+    assert.equal(res.binding.analyzedSha, null);
+    assert.ok(res.reasons.some((r) => /incomplete|refusing to mix/i.test(r)));
+  });
+
+  // 2) Date-only synthesis: analyses=[] and PR record has analysisDate + commit.sha but NO analysisId -> MUST BLOCK
+  await withLoopbackSonarServer((pathname, params, auth) => {
+    if (pathname === "/api/project_analyses/search") {
+      return { body: { analyses: [] } };
+    }
+    if (pathname === "/api/project_pull_requests/list") {
+      return {
+        body: {
+          pullRequests: [
+            {
+              key: "42",
+              branch: "test/date-only",
+              base: "main",
+              analysisDate: "2026-12-17T06:10:00+0000",
+              commit: { sha: headSha },
+              status: { qualityGateStatus: "OK" },
+            },
+          ],
+        },
+      };
+    }
+    return healthy(pathname, params, auth);
+  }, async (baseUrl) => {
+    const res = await evaluateSonarPromotionGate({
+      config: makeConfig(baseUrl, { pullRequest: "42", branch: undefined }),
+      baseSha,
+      expectedHeadSha: headSha,
+      currentBaseSha: baseSha,
+    });
+    assert.equal(res.promoted, false);
+    assert.equal(res.status, "BLOCKED");
+    assert.equal(res.binding.analysisId, null);
+    assert.ok(res.reasons.some((r) => /date-synthesized IDs are forbidden|Missing SonarQube Cloud analysisId/i.test(r)));
+  });
+
+  // 3) Whitespace-only analysisId on PR record -> MUST BLOCK
+  await withLoopbackSonarServer((pathname, params, auth) => {
+    if (pathname === "/api/project_analyses/search") {
+      return { body: { analyses: [] } };
+    }
+    if (pathname === "/api/project_pull_requests/list") {
+      return {
+        body: {
+          pullRequests: [
+            {
+              key: "42",
+              analysisId: "   ",
+              analysisDate: "2026-12-17T06:12:00+0000",
+              commit: { sha: headSha },
+              status: { qualityGateStatus: "OK" },
+            },
+          ],
+        },
+      };
+    }
+    return healthy(pathname, params, auth);
+  }, async (baseUrl) => {
+    const res = await evaluateSonarPromotionGate({
+      config: makeConfig(baseUrl, { pullRequest: "42", branch: undefined }),
+      baseSha,
+      expectedHeadSha: headSha,
+      currentBaseSha: baseSha,
+    });
+    assert.equal(res.promoted, false);
+    assert.equal(res.status, "BLOCKED");
+    assert.equal(res.binding.analysisId, null);
+  });
+});
+
+test("Sonar measure parsing: rejects null, empty string, and whitespace-only values before Number() conversion", async () => {
+  const baseSha = "999ffffffffffffffffffffffffffffffffffff0";
+  const headSha = "999fffffffffffffffffffffffffffffffffffff";
+  const healthy = makeHealthyHandler(headSha, "AX-null-check");
+
+  const requiredMetrics = [
+    "new_bugs",
+    "new_vulnerabilities",
+    "new_duplicated_lines_density",
+    "new_coverage",
+    "new_maintainability_rating",
+  ] as const;
+
+  const baseMeasures: Record<string, string> = {
+    new_coverage: "92.0",
+    new_duplicated_lines_density: "0.0",
+    new_bugs: "0",
+    new_vulnerabilities: "0",
+    new_maintainability_rating: "1",
+    new_lines: "25",
+  };
+
+  const badValues: ReadonlyArray<{ readonly label: string; readonly makeEntry: (metric: string) => Record<string, unknown> }> = [
+    { label: "top-level value: null", makeEntry: (metric) => ({ metric, value: null }) },
+    { label: "period.value: null", makeEntry: (metric) => ({ metric, period: { value: null } }) },
+    { label: "empty string", makeEntry: (metric) => ({ metric, period: { value: "" } }) },
+    { label: "whitespace-only string", makeEntry: (metric) => ({ metric, period: { value: "   \t " } }) },
+  ];
+
+  for (const metric of requiredMetrics) {
+    for (const bad of badValues) {
+      await withLoopbackSonarServer((pathname, params, auth) => {
+        if (pathname === "/api/measures/component") {
+          const measures = Object.entries(baseMeasures).map(([k, v]) =>
+            k === metric ? bad.makeEntry(k) : { metric: k, period: { value: v } }
+          );
+          return { body: { component: { measures } } };
+        }
+        return healthy(pathname, params, auth);
+      }, async (baseUrl) => {
+        const res = await evaluateSonarPromotionGate({
+          config: makeConfig(baseUrl),
+          baseSha,
+          expectedHeadSha: headSha,
+          currentBaseSha: baseSha,
+        });
+        assert.equal(res.promoted, false, `Expected BLOCKED for ${metric} with ${bad.label}`);
+        assert.equal(res.status, "BLOCKED", `Expected BLOCKED status for ${metric} with ${bad.label}`);
+        assert.ok(
+          res.reasons.some((r) => r.includes(metric)),
+          `Expected reason mentioning ${metric} for ${bad.label}, got: ${res.reasons.join("; ")}`
+        );
+      });
+    }
+  }
+});

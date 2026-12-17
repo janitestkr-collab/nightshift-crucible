@@ -283,8 +283,6 @@ async function runJudgeOrShift(mode: "judge" | "shift", argv: readonly string[])
   const runStartMonoMs = performance.now();
   const ledger = new CrucibleLedger(dbPath);
   const crashHook = readCrashHookFromEnv();
-  const confirmedKilledSiteIds = new Set<string>();
-  let tirionPatchAttempts = 0;
 
   let acquiredEpoch = 0;
   try {
@@ -299,6 +297,10 @@ async function runJudgeOrShift(mode: "judge" | "shift", argv: readonly string[])
       monoElapsedS: (performance.now() - runStartMonoMs) / 1000,
     });
     acquiredEpoch = acquired.epoch;
+
+    const rehydrated = ledger.rehydrateRunProgress(runId);
+    const confirmedKilledSiteIds = new Set<string>(rehydrated.confirmedKilledSiteIds);
+    let tirionPatchAttempts = rehydrated.tirionPatchAttempts;
 
     process.stdout.write(`CRUCIBLE_PID=${process.pid} RUN_ID=${runId} MODE=${mode} EPOCH=${acquired.epoch} RESUMED=${acquired.resumed}\n`);
 
@@ -351,7 +353,7 @@ async function runJudgeOrShift(mode: "judge" | "shift", argv: readonly string[])
           crashHook,
           useOllama: mode === "shift",
           useTirion: mode === "shift",
-          priorKilledSiteIds: Array.from(confirmedKilledSiteIds).slice(0, 3),
+          priorKilledSiteIds: Array.from(confirmedKilledSiteIds),
           maxTirionPatches,
           onConfirmedKilledSite: (siteId) => confirmedKilledSiteIds.add(siteId),
           getTirionPatchAttempts: () => tirionPatchAttempts,
@@ -393,7 +395,8 @@ async function runJudgeOrShift(mode: "judge" | "shift", argv: readonly string[])
     ledger.completeRun(runId, acquired.epoch, totalElapsedMs, totalElapsedMs / 1000, summary);
     ledger.exportJsonlAtomic(runId, jsonlPath);
 
-    console.log(JSON.stringify({ runId, ...summary, jsonlPath }, null, 2));
+    const relJsonlPath = path.relative(repoDir, jsonlPath).replaceAll("\\", "/");
+    console.log(JSON.stringify({ runId, ...summary, jsonlPath: relJsonlPath }, null, 2));
   } catch (err) {
     if (err instanceof ConcurrentRunError) {
       console.error(err.message);

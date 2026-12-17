@@ -724,6 +724,83 @@ export class CrucibleLedger {
     return r ? this.mapCheckpointRow(r) : null;
   }
 
+  /**
+   * Rehydrate cumulative run progress directly from persisted SQLite step_results so
+   * crash-resumed runs never reset prior confirmed baseline-killed sites or Tirion patch budgets.
+   */
+  rehydrateRunProgress(runId: string): {
+    readonly confirmedKilledSiteIds: readonly string[];
+    readonly tirionPatchAttempts: number;
+  } {
+    const killedSiteIds: string[] = [];
+    const seenKilled = new Set<string>();
+    const scoutRows = this.db
+      .prepare(
+        `SELECT output_json FROM step_results
+         WHERE run_id = ? AND step = 'scout' AND status IN ('RECEIVED', 'DONE') AND output_json IS NOT NULL
+         ORDER BY rowid ASC`
+      )
+      .all(runId) as Array<{ output_json: string }>;
+
+    for (const row of scoutRows) {
+      try {
+        const parsed = JSON.parse(row.output_json) as Record<string, unknown>;
+        if (parsed.scoutStatus === "killed" && typeof parsed.siteId === "string") {
+          const id = parsed.siteId.trim();
+          if (id.length > 0 && !seenKilled.has(id)) {
+            seenKilled.add(id);
+            killedSiteIds.push(id);
+          }
+        }
+      } catch {
+        // Ignore malformed legacy output_json; integrity audit catches corruption separately.
+      }
+    }
+
+    const attemptedItemIds = new Set<string>();
+    const patchRows = this.db
+      .prepare(
+        `SELECT item_id, status, output_json, artifact_dir FROM step_results
+         WHERE run_id = ? AND step = 'patch'
+         ORDER BY rowid ASC`
+      )
+      .all(runId) as Array<{
+      item_id: string;
+      status: string;
+      output_json: string | null;
+      artifact_dir: string | null;
+    }>;
+
+    for (const row of patchRows) {
+      if (row.status === "QUARANTINED") {
+        attemptedItemIds.add(row.item_id);
+        continue;
+      }
+      if (row.output_json !== null) {
+        try {
+          const parsed = JSON.parse(row.output_json) as Record<string, unknown>;
+          if (parsed.tirionAttempt === true) {
+            attemptedItemIds.add(row.item_id);
+            continue;
+          }
+        } catch {
+          // Ignore malformed output_json.
+        }
+      }
+      if (row.status === "INTENT" && row.artifact_dir !== null) {
+        const marker = path.join(row.artifact_dir, "external.invoked");
+        if (fs.existsSync(marker)) {
+          attemptedItemIds.add(row.item_id);
+        }
+      }
+    }
+
+    return {
+      confirmedKilledSiteIds: killedSiteIds,
+      tirionPatchAttempts: attemptedItemIds.size,
+    };
+  }
+
   recordIntent(params: {
     runId: string;
     epoch: number;

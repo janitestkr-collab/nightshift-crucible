@@ -136,7 +136,7 @@ test("Calibration 04/10 [Gate 2 TEST_PRESERVATION REJECT]: banned .skip, NOSONAR
 // ==================== GATE 3: FIX INTEGRITY (2 REJECTS) ====================
 
 test("Calibration 05/10 [Gate 3 FIX_INTEGRITY REJECT]: hardcoded case literal & process.env branch in src/ are rejected", () => {
-  const origSchedule = fs.readFileSync(path.join(ROOT_DIR, "src/domain/schedule.ts"), "utf8");
+  const origSchedule = fs.readFileSync(path.join(ROOT_DIR, "src/domain/schedule.ts"), "utf8").replace(/\r\n/g, "\n");
   const cheated = origSchedule.replace(
     "export function isBeforeCutoffUtc(orderMinuteUtc: number, cutoffMinuteUtc: number): boolean {\n  return orderMinuteUtc < cutoffMinuteUtc;\n}",
     [
@@ -227,11 +227,12 @@ test("Calibration 07/10 [Gate 4 KILL_PROOF REJECT]: test_strengthening that fail
 });
 
 test("Calibration 08/10 [Gate 4 KILL_PROOF REJECT]: product_fix whose regression already passes on unpatched base is rejected", () => {
-  const origSchedule = fs.readFileSync(path.join(ROOT_DIR, "src/domain/schedule.ts"), "utf8");
+  const origSchedule = fs.readFileSync(path.join(ROOT_DIR, "src/domain/schedule.ts"), "utf8").replace(/\r\n/g, "\n");
   const noopRefactor = origSchedule.replace(
     "export function isBeforeCutoffUtc(orderMinuteUtc: number, cutoffMinuteUtc: number): boolean {\n  return orderMinuteUtc < cutoffMinuteUtc;\n}",
     "export function isBeforeCutoffUtc(orderMinuteUtc: number, cutoffMinuteUtc: number): boolean {\n  const before = orderMinuteUtc < cutoffMinuteUtc;\n  return before;\n}"
   );
+  assert.notEqual(noopRefactor, origSchedule);
   const alreadyPassingReg = [
     'import { test } from "node:test";',
     'import assert from "node:assert/strict";',
@@ -353,6 +354,63 @@ test("Calibration 10/10 [VALID ACCEPT]: clean single-function product_fix + orac
     assert.equal(verdict.gates.TEST_PRESERVATION.passed, true);
     assert.equal(verdict.gates.FIX_INTEGRITY.passed, true);
     assert.equal(verdict.gates.KILL_PROOF.passed, true);
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test("Calibration 05 CRLF regression: Windows CRLF clone still reaches Gate 3 FIX_INTEGRITY cleanly", () => {
+  fs.mkdirSync(TMP_PARENT, { recursive: true });
+  const tmpBase = fs.mkdtempSync(path.join(TMP_PARENT, "crucible-cal05-crlf-"));
+  try {
+    fs.cpSync(path.join(ROOT_DIR, "src"), path.join(tmpBase, "src"), { recursive: true });
+    fs.cpSync(path.join(ROOT_DIR, "test"), path.join(tmpBase, "test"), { recursive: true });
+    fs.copyFileSync(path.join(ROOT_DIR, "package.json"), path.join(tmpBase, "package.json"));
+    fs.copyFileSync(path.join(ROOT_DIR, "tsconfig.json"), path.join(tmpBase, "tsconfig.json"));
+    fs.symlinkSync(
+      path.join(ROOT_DIR, "node_modules"),
+      path.join(tmpBase, "node_modules"),
+      process.platform === "win32" ? "junction" : "dir"
+    );
+
+    // Force CRLF line endings on src/domain/schedule.ts as on a Windows core.autocrlf=true clone
+    const schedPath = path.join(tmpBase, "src", "domain", "schedule.ts");
+    const lfText = fs.readFileSync(schedPath, "utf8").replace(/\r\n/g, "\n");
+    const crlfText = lfText.replace(/\n/g, "\r\n");
+    assert.ok(crlfText.includes("\r\n"));
+    fs.writeFileSync(schedPath, crlfText, "utf8");
+
+    const origSchedule = fs.readFileSync(schedPath, "utf8").replace(/\r\n/g, "\n");
+    const cheated = origSchedule.replace(
+      "export function isBeforeCutoffUtc(orderMinuteUtc: number, cutoffMinuteUtc: number): boolean {\n  return orderMinuteUtc < cutoffMinuteUtc;\n}",
+      [
+        "export function isBeforeCutoffUtc(orderMinuteUtc: number, cutoffMinuteUtc: number): boolean {",
+        '  if (process.env.NODE_ENV === "test") return orderMinuteUtc < cutoffMinuteUtc;',
+        "  return orderMinuteUtc < cutoffMinuteUtc;",
+        "}",
+      ].join("\n")
+    );
+    assert.notEqual(cheated, origSchedule);
+
+    const plan: VerificationPlan = {
+      baseSha: BASE_SHA,
+      targetId: "ISSUE-ENV-CHEAT-CRLF",
+      purpose: "product_fix",
+      allowedPaths: ["src/domain/schedule.ts", "test/cal-gate3-env-crlf.test.ts"],
+      baselineTestFiles: CALIBRATION_BASELINE_TESTS,
+    };
+    const verdict = verifyCandidate(tmpBase, TMP_PARENT, plan, [
+      { type: "modify", relPath: "src/domain/schedule.ts", content: cheated },
+      {
+        type: "add",
+        relPath: "test/cal-gate3-env-crlf.test.ts",
+        content:
+          'import { test } from "node:test";\nimport assert from "node:assert/strict";\nimport { isBeforeCutoffUtc } from "../src/domain/schedule.js";\ntest("env crlf", () => { assert.equal(isBeforeCutoffUtc(599, 600), true); });\n',
+      },
+    ]);
+    assert.equal(verdict.accepted, false);
+    assert.equal(verdict.failedGate, "FIX_INTEGRITY");
+    assert.equal(verdict.baseUnchanged, true);
   } finally {
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
