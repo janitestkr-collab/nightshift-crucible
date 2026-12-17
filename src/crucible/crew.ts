@@ -585,29 +585,36 @@ export function buildTirionWitnessPromptAndStub(
   const marker = "__WITNESS_BODY__";
   const stubContent = `${marker}\n`;
   const stubHash = createHash("sha256").update(stubContent, "utf8").digest("hex");
+  const [rawPrev = "", rawNext = ""] = obligation.pair.split("->");
+  const prevKind = rawPrev.split(":")[0] || "RESERVE";
+  const nextKind = rawNext.split(":")[0] || "CONFIRM_RESERVATION";
+  const targetMinute = obligation.boundary === "BEFORE" ? 599 : obligation.boundary === "AFTER" ? 601 : 600;
+  const targetWh =
+    propertyId === "warehouse_reversal"
+      ? [
+          { id: "WH-A", initialStock: 1, cutoffMinuteUtc: 600 },
+          { id: "WH-B", initialStock: 1, cutoffMinuteUtc: 600 },
+        ]
+      : [{ id: "WH-A", initialStock: 1, cutoffMinuteUtc: 600 }];
   const sampleObj = {
-    warehouses:
-      propertyId === "warehouse_reversal"
-        ? [
-            { id: "WH-A", initialStock: 1, cutoffMinuteUtc: 600 },
-            { id: "WH-B", initialStock: 1, cutoffMinuteUtc: 600 },
-          ]
-        : [{ id: "WH-A", initialStock: 1, cutoffMinuteUtc: 600 }],
+    warehouses: targetWh,
     holidays: [],
-    events: [{ eventId: "e1", kind: "ALLOCATE", orderId: "O1", quantity: 1, eventMinuteUtc: 599 }],
+    events: [
+      { eventId: "e1", kind: prevKind, orderId: "O1", quantity: 1, eventMinuteUtc: 595 },
+      { eventId: "e2", kind: nextKind, orderId: "O1", quantity: 1, eventMinuteUtc: targetMinute },
+    ],
     transformId: propertyId,
   };
   const exampleReplace = JSON.stringify(JSON.stringify(sampleObj));
   const prompt = [
-    `Call apply_patch on ${targetFile} with expected_sha256 "${stubHash}" and kind "search_replace".`,
-    `CRITICAL: Both "search" and "replace" in apply_patch MUST be JSON STRINGS (quoted text with inner double quotes escaped as \\"). NEVER pass a raw JSON object/map for "search" or "replace".`,
-    `Set "search" to "${marker}".`,
-    `Set "replace" to a JSON-encoded string whose decoded text has ONLY keys {"warehouses","holidays","events","transformId"} (NO expected output).`,
-    `Format-only example (change the events to actually trigger the target transition below; do NOT blindly copy ALLOCATE): ${exampleReplace}`,
-    `Allowed event kinds: ALLOCATE, RESERVE (add reservationId, ttlMinutes:10), CONFIRM_RESERVATION (add reservationId), RELEASE_RESERVATION (add reservationId), CANCEL, RESTOCK, EXPIRE_RESERVATIONS.`,
-    `Bounds: 1-2 warehouses (initialStock 1..2, cutoffMinuteUtc 600), <=2 holidays, 1-4 events (quantity 1..2, eventMinuteUtc 599|600|601), transformId MUST be "${propertyId}".`,
-    `Target untested transition: ${obligation.pair} (boundary=${obligation.boundary}, stockBucket=${obligation.stockBucket}, fields=${obligation.observedFields.join(",")}).`,
-    `Call apply_patch ONCE. As soon as apply_patch succeeds, STOP calling tools and reply "Done."`,
+    `Edit ${targetFile} (expected_sha256 "${stubHash}") using apply_patch (kind "search_replace") to change ${marker} to a JSON-encoded string.`,
+    `CRITICAL: Both "search" and "replace" in apply_patch MUST be JSON STRINGS (inner quotes escaped as \\"). NEVER pass a raw JSON object/map for "search" or "replace". Do NOT reply without calling apply_patch.`,
+    `Decoded JSON must have ONLY keys {"warehouses","holidays","events","transformId"} (NO expected output).`,
+    `Target untested transition: ${obligation.pair} (boundary=${obligation.boundary} -> minute ${targetMinute}, stockBucket=${obligation.stockBucket}, fields=${obligation.observedFields.join(",")}).`,
+    `Build 1-4 events in order to produce ${rawPrev} then ${rawNext} (add prerequisite setup events first if needed: e.g. RESERVE before RELEASE/CONFIRM, ALLOCATE before CANCEL, CANCEL with damaged/restockImmediately:false before RESTOCK; include "reservationId":"RES1","ttlMinutes":10 for RESERVE and "reservationId":"RES1" for CONFIRM_RESERVATION/RELEASE_RESERVATION; set warehouse "initialStock" 1..2 and "cutoffMinuteUtc":600; include holidays if needed).`,
+    `Escaped-string format template (adjust prerequisite events, quantities, minutes, and required fields to reach ${obligation.pair}): ${exampleReplace}`,
+    `Bounds: 1-2 warehouses (initialStock 1..2), <=2 holidays, 1-4 events (quantity 1..2), transformId MUST be "${propertyId}".`,
+    `Call apply_patch ONCE. After it succeeds, stop and reply "Done."`,
   ].join("\n");
   return { stubContent, prompt };
 }
@@ -1678,7 +1685,7 @@ function buildTirionShiftPromptAndStub(
     .slice(0, 32)
     .join("\n");
 
-  const marker = "// __CRUCIBLE_TEST_BODY__";
+  const marker = 'test("replace_me", () => { assert.ok(true); });';
   const stubContent = [
     'import { test } from "node:test";',
     'import assert from "node:assert/strict";',
@@ -1692,13 +1699,13 @@ function buildTirionShiftPromptAndStub(
     ? `Property focus: ${propertyId}. Write one TypeScript node:test (<=40 lines) with a loop over >=2 distinct inputs and a relational/arithmetic assertion on the targetModule return value inside the loop (plus >=2 assertions total). It must pass on the clean base and fail with AssertionError if line ${site.line} mutates ${JSON.stringify(site.originalText)} -> ${JSON.stringify(site.replacementText)} (${site.kind}).`
     : `Property focus: ${propertyId}. Write one focused TypeScript node:test (<=40 lines) calling targetModule.<fn>(...) using assert.equal/assert.deepEqual. It must pass on the clean base and fail with AssertionError if line ${site.line} mutates ${JSON.stringify(site.originalText)} -> ${JSON.stringify(site.replacementText)} (${site.kind}).`;
   const prompt = [
-    `Call apply_patch (kind "search_replace") on ${targetFile} with expected_sha256 "${stubHash}".`,
-    `Set "search" to the exact single line: ${marker}`,
-    `The 3 ESM imports (test, assert, targetModule from "${relImport}") are ALREADY on lines 1-3 of ${targetFile}.`,
-    `Your "replace" string MUST start directly with test( — NEVER write any import line, NEVER call require(), NEVER redeclare test/assert/targetModule (duplicate imports fail tsc).`,
-    `Call functions via targetModule.<name>, use single quotes inside TS code, use assert.deepEqual for objects/arrays, provide complete object literals, and avoid .skip, as any, or empty catch.`,
+    `Edit ${targetFile} (expected_sha256 "${stubHash}") using apply_patch (kind "search_replace") to change the single line \`${marker}\` to your real test("...", () => { ... }); call.`,
+    `Do NOT edit ${site.relPath}; edit ONLY ${targetFile}.`,
+    `The 3 ESM imports (test, assert, targetModule) are ALREADY on lines 1-3; your "replace" string MUST start directly with test( and MUST NOT contain any import or require() statement.`,
+    `Call functions via targetModule.<name>, use assert.deepEqual for objects/arrays, provide complete object literals, and avoid .skip, as any, or empty catch.`,
     propertyGuidance,
-    `Source context (${site.relPath}:${startLine}-${endLine}):\n${snippet}`,
+    `Exact current file content of ${targetFile}:\n${stubContent}`,
+    `Read-only source context (${site.relPath}:${startLine}-${endLine}):\n${snippet}`,
   ].join("\n");
   return { stubContent, prompt };
 }
