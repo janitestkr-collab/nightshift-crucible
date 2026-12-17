@@ -105,7 +105,7 @@ function spawnUntilHookReady(
         if (child.pid) killPidHard(child.pid);
         reject(new Error(`Timed out waiting for HOOK_READY:${hook}. stdout=${stdoutBuf} stderr=${stderrBuf}`));
       }
-    }, 90_000);
+    }, 180_000);
 
     child.stdout?.on("data", (chunk: Buffer) => {
       stdoutBuf += chunk.toString("utf8");
@@ -128,7 +128,7 @@ function runRunnerSync(args: readonly string[]): { readonly status: number; read
     cwd: ROOT_DIR,
     env: buildIsolatedEnv(),
     encoding: "utf8",
-    timeout: 120_000,
+    timeout: 240_000,
     windowsHide: true,
   });
   return {

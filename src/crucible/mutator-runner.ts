@@ -100,6 +100,46 @@ function transpileSingleModuleToJs(mutatedTs: string, fileName: string, options:
   return res.outputText;
 }
 
+const ALLOWED_MUTATOR_ENV_EXACT = new Set([
+  "PATH",
+  "SYSTEMROOT",
+  "COMSPEC",
+  "TEMP",
+  "TMP",
+  "HOME",
+  "USERPROFILE",
+  "APPDATA",
+  "LOCALAPPDATA",
+]);
+
+const ALLOWED_MUTATOR_ENV_PREFIXES = [
+  "NODE_",
+  "TIRION_",
+  "CRUCIBLE_",
+  "OMEGA_",
+  "OLLAMA_",
+  "NPM_CONFIG_",
+] as const;
+
+function buildSanitizedMutatorEnv(): NodeJS.ProcessEnv {
+  const childEnv: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v === undefined) continue;
+    const upper = k.toUpperCase();
+    if (
+      ALLOWED_MUTATOR_ENV_EXACT.has(upper) ||
+      ALLOWED_MUTATOR_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix))
+    ) {
+      childEnv[k] = v;
+    }
+  }
+  childEnv.NODE_NO_WARNINGS = "1";
+  delete childEnv.NODE_TEST_CONTEXT;
+  delete childEnv.NODE_TEST_WORKER_ID;
+  delete childEnv.NODE_V8_COVERAGE;
+  return childEnv;
+}
+
 export function evaluateSingleSiteInTemp(
   site: MutationSite,
   checkOverlay: (filePath: string, mutatedSource: string) => readonly ts.Diagnostic[],
@@ -132,15 +172,13 @@ export function evaluateSingleSiteInTemp(
 
   try {
     fs.writeFileSync(targetJsPath, mutatedJs, "utf8");
-    const childEnv: NodeJS.ProcessEnv = { ...process.env, NODE_NO_WARNINGS: "1" };
-    delete childEnv.NODE_TEST_CONTEXT;
-    delete childEnv.NODE_TEST_WORKER_ID;
-    delete childEnv.NODE_V8_COVERAGE;
-    const run = spawnSync(process.execPath, ["--test", ...testJsPaths], {
+    const childEnv = buildSanitizedMutatorEnv();
+    const run = spawnSync(process.execPath, ["--test", "--test-concurrency=2", ...testJsPaths], {
       cwd: tmpWorkspaceDir,
       encoding: "utf8",
       timeout: timeoutMs,
       env: childEnv,
+      windowsHide: true,
     });
     const elapsedMs = Math.round(performance.now() - t0);
 
@@ -217,10 +255,7 @@ export function runMutationCohort(
     );
 
     // Preflight: verify clean baseline passes in temp workspace so load errors can never masquerade as kills
-    const preflightEnv: NodeJS.ProcessEnv = { ...process.env, NODE_NO_WARNINGS: "1" };
-    delete preflightEnv.NODE_TEST_CONTEXT;
-    delete preflightEnv.NODE_TEST_WORKER_ID;
-    delete preflightEnv.NODE_V8_COVERAGE;
+    const preflightEnv = buildSanitizedMutatorEnv();
     const preflight = spawnSync(process.execPath, ["--test", ...testJsPaths], {
       cwd: tmpWork,
       encoding: "utf8",

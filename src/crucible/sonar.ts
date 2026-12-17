@@ -202,6 +202,7 @@ interface RawHotspotsResponse {
 
 interface RawMeasuresResponse {
   readonly component?: {
+    readonly key?: string;
     readonly analysisId?: string;
     readonly measures?: ReadonlyArray<{
       readonly metric?: string;
@@ -211,10 +212,25 @@ interface RawMeasuresResponse {
   };
 }
 
+const SYNTHETIC_DATE_ANALYSIS_ID_RE = /^pr-[^-]+-\d{4}-\d{2}-\d{2}/i;
+const RAW_ISO_DATE_ID_RE = /^\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i;
+
 function normalizeNonEmptyString(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
   return trimmed.length > 0 ? trimmed : null;
+}
+
+/**
+ * Shared fail-closed validator used identically by both sonar.ts and crew.ts.
+ * Rejects blank/whitespace-only IDs and synthetic date-like IDs such as "pr-4-2026-12-17".
+ */
+export function validAnalysisId(raw: unknown): raw is string {
+  const normalized = normalizeNonEmptyString(raw);
+  if (normalized === null) return false;
+  if (SYNTHETIC_DATE_ANALYSIS_ID_RE.test(normalized)) return false;
+  if (RAW_ISO_DATE_ID_RE.test(normalized)) return false;
+  return true;
 }
 
 function normalizeGateStatus(raw: string | undefined, ignoredConditions: boolean, conditionCount: number): SonarGateStatus {
@@ -417,9 +433,18 @@ export async function evaluateSonarPromotionGate(params: EvaluateSonarGateParams
     // Require ONE single real analysis record containing BOTH real analysisId AND commit SHA.
     // Never stitch analysis A (missing SHA) with PR analysis B (candidate SHA), and never synthesize IDs from dates.
     if (latestAnalysis !== undefined) {
-      const analysisId = normalizeNonEmptyString(latestAnalysis.key);
+      const rawAnalysisId = normalizeNonEmptyString(latestAnalysis.key);
+      const analysisId = validAnalysisId(rawAnalysisId) ? rawAnalysisId : null;
       const analyzedSha = normalizeNonEmptyString(latestAnalysis.revision);
       const analysisUtc = normalizeNonEmptyString(latestAnalysis.date);
+      if (rawAnalysisId !== null && analysisId === null) {
+        return {
+          analysisId: null,
+          analyzedSha: null,
+          analysisUtc,
+          bindingError: `Rejected synthetic/date-like Sonar analysisId "${rawAnalysisId}" in project_analyses record.`,
+        };
+      }
       if (!analysisId || !analyzedSha) {
         return {
           analysisId: null,
@@ -448,9 +473,18 @@ export async function evaluateSonarPromotionGate(params: EvaluateSonarGateParams
           bindingError: `Matching Sonar pullRequest record (${config.pullRequest}) not found.`,
         };
       }
-      const analysisId = normalizeNonEmptyString(matchedPr.analysisId);
+      const rawAnalysisId = normalizeNonEmptyString(matchedPr.analysisId);
+      const analysisId = validAnalysisId(rawAnalysisId) ? rawAnalysisId : null;
       const analyzedSha = normalizeNonEmptyString(matchedPr.commit?.sha);
       const analysisUtc = normalizeNonEmptyString(matchedPr.analysisDate);
+      if (rawAnalysisId !== null && analysisId === null) {
+        return {
+          analysisId: null,
+          analyzedSha: null,
+          analysisUtc,
+          bindingError: `Rejected synthetic/date-like Sonar pullRequest analysisId "${rawAnalysisId}" (date-synthesized IDs are forbidden).`,
+        };
+      }
       if (!analysisId || !analyzedSha) {
         return {
           analysisId: null,
@@ -510,18 +544,39 @@ export async function evaluateSonarPromotionGate(params: EvaluateSonarGateParams
     const ignoredConditions = Boolean(gateRes.projectStatus?.ignoredConditions);
     const gateStatus = normalizeGateStatus(gateRes.projectStatus?.status, ignoredConditions, conditions.length);
     const measures = extractMeasures(measuresRes);
-    const hotspots: SonarHotspotSummary[] = (hotspotsRes.hotspots ?? []).map((h) => ({
-      key: String(h.key ?? ""),
-      ruleKey: String(h.ruleKey ?? ""),
-      component: String(h.component ?? ""),
-      line: typeof h.line === "number" ? h.line : null,
-      message: String(h.message ?? ""),
-      status: String(h.status ?? "TO_REVIEW"),
-      vulnerabilityProbability: String(h.vulnerabilityProbability ?? "MEDIUM"),
-    }));
-    const unreviewedHotspots = Math.max(hotspots.length, hotspotsRes.paging?.total ?? 0);
+    const hotspotsArrayValid = Array.isArray(hotspotsRes?.hotspots);
+    const rawHotspotsTotal = hotspotsRes?.paging?.total;
+    const hotspotsPagingValid =
+      typeof rawHotspotsTotal === "number" &&
+      Number.isInteger(rawHotspotsTotal) &&
+      Number.isFinite(rawHotspotsTotal) &&
+      rawHotspotsTotal >= 0;
+    const hotspots: SonarHotspotSummary[] = hotspotsArrayValid
+      ? hotspotsRes.hotspots!.map((h) => ({
+          key: String(h.key ?? ""),
+          ruleKey: String(h.ruleKey ?? ""),
+          component: String(h.component ?? ""),
+          line: typeof h.line === "number" ? h.line : null,
+          message: String(h.message ?? ""),
+          status: String(h.status ?? "TO_REVIEW"),
+          vulnerabilityProbability: String(h.vulnerabilityProbability ?? "MEDIUM"),
+        }))
+      : [];
+    const unreviewedHotspots =
+      hotspotsArrayValid && hotspotsPagingValid ? Math.max(hotspots.length, rawHotspotsTotal) : 0;
 
     const reasons: string[] = [];
+
+    const measuresComponentKey = normalizeNonEmptyString(measuresRes?.component?.key);
+    if (measuresComponentKey === null) {
+      reasons.push(
+        `Missing component.key in Sonar measures response (expected "${config.projectKey}"; fail-closed).`
+      );
+    } else if (measuresComponentKey !== config.projectKey) {
+      reasons.push(
+        `Sonar measures component.key mismatch: got "${measuresComponentKey}", expected "${config.projectKey}" (fail-closed).`
+      );
+    }
 
     if (gateStatus !== "OK") {
       reasons.push(`Quality Gate status is ${gateStatus} (expected OK).`);
@@ -539,17 +594,17 @@ export async function evaluateSonarPromotionGate(params: EvaluateSonarGateParams
     if (snapAfter.bindingError && snapAfter.bindingError !== snapBefore.bindingError) {
       reasons.push(snapAfter.bindingError);
     }
-    if (!analysisId) {
-      reasons.push("Missing SonarQube Cloud analysisId binding.");
+    if (!validAnalysisId(analysisId)) {
+      reasons.push("Missing or invalid SonarQube Cloud analysisId binding.");
     } else {
-      if (snapAfter.analysisId !== analysisId || snapAfter.analyzedSha !== analyzedSha) {
+      if (!validAnalysisId(snapAfter.analysisId) || snapAfter.analysisId !== analysisId || snapAfter.analyzedSha !== analyzedSha) {
         reasons.push(
           `Inconsistent Sonar analysisId across requests (before=${analysisId}@${analyzedSha ?? "null"}, after=${snapAfter.analysisId ?? "null"}@${snapAfter.analyzedSha ?? "null"}).`
         );
       }
       if (gateRes.projectStatus?.analysisId !== undefined) {
         const gateAnalysisId = normalizeNonEmptyString(gateRes.projectStatus.analysisId);
-        if (gateAnalysisId !== analysisId) {
+        if (!validAnalysisId(gateAnalysisId) || gateAnalysisId !== analysisId) {
           reasons.push(
             `Quality Gate response analysisId (${gateAnalysisId ?? "empty"}) does not match expected analysisId (${analysisId}).`
           );
@@ -557,7 +612,7 @@ export async function evaluateSonarPromotionGate(params: EvaluateSonarGateParams
       }
       if (measuresRes.component?.analysisId !== undefined) {
         const measuresAnalysisId = normalizeNonEmptyString(measuresRes.component.analysisId);
-        if (measuresAnalysisId !== analysisId) {
+        if (!validAnalysisId(measuresAnalysisId) || measuresAnalysisId !== analysisId) {
           reasons.push(
             `Measures response analysisId (${measuresAnalysisId ?? "empty"}) does not match expected analysisId (${analysisId}).`
           );
@@ -569,7 +624,11 @@ export async function evaluateSonarPromotionGate(params: EvaluateSonarGateParams
     } else if (analyzedSha !== params.expectedHeadSha) {
       reasons.push(`Stale analysis SHA: Sonar analyzed ${analyzedSha}, expected candidate head ${params.expectedHeadSha}.`);
     }
-    if (unreviewedHotspots > 0) {
+    if (!hotspotsArrayValid || !hotspotsPagingValid) {
+      reasons.push(
+        "Malformed or empty Sonar hotspots response (requires hotspots array and finite non-negative paging.total; fail-closed)."
+      );
+    } else if (unreviewedHotspots > 0) {
       reasons.push(`${unreviewedHotspots} unreviewed security hotspot(s) in TO_REVIEW state; auto-approval is forbidden.`);
     }
 

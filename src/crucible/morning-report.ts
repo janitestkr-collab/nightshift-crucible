@@ -1,11 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
-import { type CrucibleStep, type LedgerEvent } from "./ledger.js";
+import { computeMergedActiveWorkSeconds, type CrucibleStep, type LedgerEvent } from "./ledger.js";
 
 export type StageVisualState = "DONE" | "PENDING" | "SKIPPED" | "BLOCKED";
 
 export interface MorningCandidateRow {
   readonly itemId: string;
+  readonly seq: number;
   readonly candidateBranch: string;
   readonly candidateHeadSha: string;
   readonly targetKey: string;
@@ -18,7 +19,46 @@ export interface MorningCandidateRow {
   readonly reproCommand: string;
   readonly qualityGate: string;
   readonly sonarPromoted: boolean;
+  readonly syntheticMutation: boolean;
   readonly detail: string;
+}
+
+export interface MorningWitnessRow {
+  readonly itemId: string;
+  readonly seq: number;
+  readonly witnessKey: string;
+  readonly targetKey: string;
+  readonly pair: string;
+  readonly boundary: string;
+  readonly stockBucket: string;
+  readonly invariant: string;
+  readonly transformId: string;
+  readonly verified: boolean;
+  readonly witnessStatus: "VIOLATION_CONFIRMED" | "GAP_CLOSED" | "HOLD";
+  readonly violationKind: string | null;
+  readonly expectedSummary: string;
+  readonly observedSummary: string;
+  readonly reproCount: number;
+  readonly eventSummary: readonly string[];
+  readonly stockSummary: string;
+  readonly qualityGate: string;
+  readonly reproCommand: string;
+}
+
+export interface MorningFeaturedReview {
+  readonly category: "REPRO_VIOLATION" | "PROVEN_GAP" | "USEFUL_HOLD" | "HONEST_ZERO";
+  readonly badge: string;
+  readonly tone: "fail" | "pass" | "pending" | "neutral";
+  readonly headline: string;
+  readonly whyLine: string;
+  readonly syntheticMutationLabel: string | null;
+  readonly reproCommand: string;
+  readonly candidateSha: string | null;
+  readonly gateStatus: string;
+  readonly jsonlSeq: number | null;
+  readonly expectedVsObserved: string;
+  readonly eventTrace: readonly string[];
+  readonly diffPreview: string | null;
 }
 
 export interface MorningOracleSliceRow {
@@ -33,6 +73,7 @@ export interface MorningOracleSliceRow {
 }
 
 export interface AutopsyEntry {
+  readonly seq: number;
   readonly utcTime: string;
   readonly targetKey: string;
   readonly stage: string;
@@ -80,6 +121,10 @@ export interface MorningReportModel {
   readonly stageStates: Readonly<Record<CrucibleStep, StageVisualState>>;
   readonly completedStages: ReadonlySet<string>;
   readonly candidates: readonly MorningCandidateRow[];
+  readonly witnesses: readonly MorningWitnessRow[];
+  readonly witnessViolationsCount: number;
+  readonly witnessGapsClosedCount: number;
+  readonly featuredReview: MorningFeaturedReview;
   readonly oracleSlices: readonly MorningOracleSliceRow[];
   readonly autopsies: readonly AutopsyEntry[];
   readonly totalEvents: number;
@@ -159,41 +204,8 @@ function computeActiveAndDowntimeSeconds(events: readonly LedgerEvent[], wallSpa
   if (events.length === 0) {
     return { activeWorkSec: 0, downtimeSec: 0 };
   }
-  const byEpoch = new Map<number, { maxMono: number; firstMs: number; lastMs: number; stepMs: number }>();
-  for (const ev of events) {
-    const epoch = Number(ev.epoch ?? 1);
-    const ts = Date.parse(ev.utc);
-    const mono = Math.max(0, Number(ev.monoElapsedS ?? 0));
-    const cur = byEpoch.get(epoch);
-    const addStepMs =
-      ev.phase === "DONE" || ev.phase === "REJECTED" || ev.phase === "QUARANTINED"
-        ? Math.max(0, Number(ev.elapsedMs ?? 0))
-        : 0;
-    if (!cur) {
-      byEpoch.set(epoch, {
-        maxMono: mono,
-        firstMs: Number.isFinite(ts) ? ts : 0,
-        lastMs: Number.isFinite(ts) ? ts : 0,
-        stepMs: addStepMs,
-      });
-    } else {
-      cur.maxMono = Math.max(cur.maxMono, mono);
-      if (Number.isFinite(ts)) {
-        cur.firstMs = cur.firstMs === 0 ? ts : Math.min(cur.firstMs, ts);
-        cur.lastMs = Math.max(cur.lastMs, ts);
-      }
-      cur.stepMs += addStepMs;
-    }
-  }
-
-  let summedActive = 0;
-  for (const stats of byEpoch.values()) {
-    const epochUtcSpan = stats.lastMs >= stats.firstMs ? (stats.lastMs - stats.firstMs) / 1000 : 0;
-    const epochActive = Math.max(stats.maxMono, epochUtcSpan, stats.stepMs / 1000);
-    summedActive += epochActive;
-  }
-
-  const activeWorkSec = wallSpanSec > 0 ? Math.min(wallSpanSec, summedActive) : summedActive;
+  const merged = computeMergedActiveWorkSeconds(events);
+  const activeWorkSec = wallSpanSec > 0 ? Math.min(wallSpanSec, merged) : merged;
   const downtimeSec = Math.max(0, wallSpanSec - activeWorkSec);
   return { activeWorkSec, downtimeSec };
 }
@@ -242,6 +254,7 @@ export function buildMorningReportModel(
   let verifyExecuted = false;
 
   const candidatesByItem = new Map<string, MorningCandidateRow>();
+  const witnessesByItem = new Map<string, MorningWitnessRow>();
   const oracleByItem = new Map<string, MorningOracleSliceRow>();
   const autopsies: AutopsyEntry[] = [];
   const seenAutopsyKey = new Set<string>();
@@ -353,6 +366,7 @@ export function buildMorningReportModel(
                 : null;
           candidatesByItem.set(ev.itemId, {
             itemId: ev.itemId,
+            seq: ev.seq,
             candidateBranch,
             candidateHeadSha,
             targetKey: sanitizePublicText(String(h.targetKey ?? ev.itemId.slice(0, 8))),
@@ -365,6 +379,7 @@ export function buildMorningReportModel(
             reproCommand: sanitizePublicText(String(h.reproCommand ?? "npm test")),
             qualityGate,
             sonarPromoted,
+            syntheticMutation: true,
             detail: sanitizePublicText(
               typeof r.triageRationale === "string"
                 ? r.triageRationale
@@ -372,6 +387,70 @@ export function buildMorningReportModel(
             ),
           });
         }
+      } else if (entryKind === "witness" && ev.itemId) {
+        const rawQualityGate = typeof h.qualityGate === "string" ? h.qualityGate.trim() : "";
+        const rawStatus = String(h.witnessStatus ?? h.status ?? (h.verified === false ? "WITNESS_HOLD" : "GAP_CLOSED"));
+        const explicitlyUnverified =
+          h.verified === false ||
+          r.verified === false ||
+          h.patchSkipped === true ||
+          r.patchSkipped === true ||
+          rawQualityGate === "WITNESS_HOLD" ||
+          rawQualityGate === "WITNESS_SKIPPED_CAP" ||
+          rawStatus.startsWith("SKIPPED_") ||
+          rawStatus === "WITNESS_HOLD" ||
+          rawStatus === "HOLD";
+        const verified =
+          !explicitlyUnverified &&
+          (h.verified === true ||
+            (h.verified === undefined && (rawStatus === "VIOLATION_CONFIRMED" || rawStatus === "GAP_CLOSED")));
+        const witnessStatus: MorningWitnessRow["witnessStatus"] =
+          verified && rawStatus === "VIOLATION_CONFIRMED"
+            ? "VIOLATION_CONFIRMED"
+            : verified && rawStatus === "GAP_CLOSED"
+              ? "GAP_CLOSED"
+              : "HOLD";
+        const holdReasonText =
+          typeof h.holdReason === "string" && h.holdReason.trim().length > 0
+            ? h.holdReason.trim()
+            : typeof h.witnessSkippedReason === "string" && h.witnessSkippedReason.trim().length > 0
+              ? h.witnessSkippedReason.trim()
+              : rawStatus;
+        const ba =
+          h.beforeAfter && typeof h.beforeAfter === "object"
+            ? (h.beforeAfter as Record<string, unknown>)
+            : null;
+        const eventSummary = Array.isArray(ba?.eventSummary)
+          ? ba.eventSummary.map((s) => sanitizePublicText(String(s)))
+          : [];
+        const stockSummary = ba
+          ? `init=${Number(ba.initialTotalStock ?? 0)} -> avail=${Number(ba.finalAvailable ?? 0)}, res=${Number(ba.finalReserved ?? 0)}, ship=${Number(ba.finalNetShipped ?? 0)}, quar=${Number(ba.finalQuarantined ?? 0)}`
+          : "n/a";
+        witnessesByItem.set(ev.itemId, {
+          itemId: ev.itemId,
+          seq: ev.seq,
+          witnessKey: String(h.witnessKey ?? ev.itemId).slice(0, 12),
+          targetKey: sanitizePublicText(String(h.targetKey ?? ev.itemId.slice(0, 8))),
+          pair: sanitizePublicText(String(h.pair ?? "transition")),
+          boundary: String(h.boundary ?? "NONE"),
+          stockBucket: String(h.stockBucket ?? "EXACT"),
+          invariant: String(h.invariant ?? "conservation"),
+          transformId: String(h.transformId ?? h.invariant ?? "conservation"),
+          verified,
+          witnessStatus,
+          violationKind: h.violationKind ? sanitizePublicText(String(h.violationKind)) : null,
+          expectedSummary: sanitizePublicText(String(h.expectedSummary ?? "Invariants hold across redelivery and warehouse reversal")),
+          observedSummary: sanitizePublicText(
+            String(witnessStatus === "HOLD" ? (h.observedSummary ?? holdReasonText) : (h.observedSummary ?? witnessStatus))
+          ),
+          reproCount: Number(h.reproCount ?? 0),
+          eventSummary,
+          stockSummary,
+          qualityGate: rawQualityGate || (verified ? "WITNESS_GAP_CLOSED" : "WITNESS_HOLD"),
+          reproCommand: sanitizePublicText(
+            String(h.reproCommand ?? `node dist/src/crucible/runner.js replay-witness --run-id ${runId} --item-id ${ev.itemId}`)
+          ),
+        });
       } else if (entryKind === "oracle_verification" && ev.itemId && !oracleByItem.has(ev.itemId)) {
         oracleByItem.set(ev.itemId, {
           itemId: ev.itemId,
@@ -401,6 +480,7 @@ export function buildMorningReportModel(
               ? r.reasons.map(String).join("; ")
               : ev.error ?? `Rejected at stage ${ev.role}`;
         autopsies.push({
+          seq: ev.seq,
           utcTime: formatUtcClock(ev.utc),
           targetKey: sanitizePublicText(String(r.targetKey ?? r.siteId ?? ev.itemId?.slice(0, 8) ?? "item")),
           stage: ev.role,
@@ -414,11 +494,106 @@ export function buildMorningReportModel(
   const mutationScorePct = denom > 0 ? `${((mutationsKilled / denom) * 100).toFixed(1)}%` : "0.0%";
 
   const candidates = Array.from(candidatesByItem.values());
+  const witnesses = Array.from(witnessesByItem.values());
+  const witnessViolationsCount = witnesses.filter((w) => w.verified && w.witnessStatus === "VIOLATION_CONFIRMED").length;
+  const witnessGapsClosedCount = witnesses.filter((w) => w.verified && w.witnessStatus === "GAP_CLOSED").length;
   const oracleSlices = Array.from(oracleByItem.values());
   const verifiedCount = candidates.length;
   const promotedCount = candidates.filter((c) => c.sonarPromoted).length;
   const pendingSonarCount = candidates.filter((c) => !c.sonarPromoted).length;
   const rejectedCount = autopsies.length;
+
+  // Priority selection for "One Order to Review at 07:00 AM":
+  // 1. Confirmed 2x reproduced violation -> 2. Proven test gap (patch or witness gap closed) -> 3. Useful hold -> 4. Honest 0
+  const confirmedViolation = witnesses.find((w) => w.verified && w.witnessStatus === "VIOLATION_CONFIRMED" && w.reproCount >= 2);
+  const firstCandidate = candidates[0];
+  const firstGapWitness = witnesses.find((w) => w.verified && w.witnessStatus === "GAP_CLOSED");
+  const firstAutopsy = autopsies[0];
+
+  let featuredReview: MorningFeaturedReview;
+  if (confirmedViolation) {
+    featuredReview = {
+      category: "REPRO_VIOLATION",
+      badge: `2x Repro Violation · ${confirmedViolation.violationKind ?? confirmedViolation.transformId}`,
+      tone: "fail",
+      headline: `Confirmed invariant violation on ${confirmedViolation.pair} (${confirmedViolation.boundary}/${confirmedViolation.stockBucket})`,
+      whyLine: `Reproduced ${confirmedViolation.reproCount}x deterministically after event minimization; held for human review with zero main-branch edits.`,
+      syntheticMutationLabel: null,
+      reproCommand: confirmedViolation.reproCommand,
+      candidateSha: null,
+      gateStatus: confirmedViolation.qualityGate,
+      jsonlSeq: confirmedViolation.seq,
+      expectedVsObserved: `Expected: ${confirmedViolation.expectedSummary} | Observed: ${confirmedViolation.observedSummary} (${confirmedViolation.stockSummary})`,
+      eventTrace: confirmedViolation.eventSummary,
+      diffPreview: null,
+    };
+  } else if (firstCandidate) {
+    featuredReview = {
+      category: "PROVEN_GAP",
+      badge: firstCandidate.sonarPromoted ? "Proven Gap · Sonar OK" : "Proven Gap · Held Pending Sonar",
+      tone: firstCandidate.sonarPromoted ? "pass" : "pending",
+      headline: `Verified boundary test for survived mutant ${firstCandidate.targetKey} on ${firstCandidate.candidateBranch}`,
+      whyLine: firstCandidate.sonarPromoted
+        ? `Passed all 4 anti-cheat gates and Sonar Quality Gate; ready for explicit human merge.`
+        : `Passed all 4 local anti-cheat gates (+${firstCandidate.addedLines}/-${firstCandidate.deletedLines}) and held pending SonarQube Cloud candidate analysis.`,
+      syntheticMutationLabel: "Synthetic mutation (generated mutant kill, not a production defect)",
+      reproCommand: firstCandidate.reproCommand,
+      candidateSha: firstCandidate.candidateHeadSha,
+      gateStatus: firstCandidate.qualityGate,
+      jsonlSeq: firstCandidate.seq,
+      expectedVsObserved: `Expected: new test passes on clean base & fails AssertionError on mutant ${firstCandidate.targetKey} | Observed: ${firstCandidate.qualityGate}`,
+      eventTrace: [`Inspect branch: ${firstCandidate.inspectCommand}`],
+      diffPreview: firstCandidate.unifiedDiff || null,
+    };
+  } else if (firstGapWitness) {
+    featuredReview = {
+      category: "PROVEN_GAP",
+      badge: `Proven Transition Gap Closed · ${firstGapWitness.transformId}`,
+      tone: "pass",
+      headline: `Closed untested reachable transition ${firstGapWitness.pair} (${firstGapWitness.boundary}/${firstGapWitness.stockBucket})`,
+      whyLine: `Verified conservation (incl. quarantined), redelivery, and warehouse-reversal with 0 violations; JSON witness is not counted as code promotion.`,
+      syntheticMutationLabel: null,
+      reproCommand: firstGapWitness.reproCommand,
+      candidateSha: null,
+      gateStatus: firstGapWitness.qualityGate,
+      jsonlSeq: firstGapWitness.seq,
+      expectedVsObserved: `Expected: ${firstGapWitness.expectedSummary} | Observed: ${firstGapWitness.observedSummary} (${firstGapWitness.stockSummary})`,
+      eventTrace: firstGapWitness.eventSummary,
+      diffPreview: null,
+    };
+  } else if (firstAutopsy) {
+    featuredReview = {
+      category: "USEFUL_HOLD",
+      badge: `Held at ${firstAutopsy.stage}`,
+      tone: "pending",
+      headline: `Held candidate ${firstAutopsy.targetKey} at ${firstAutopsy.stage} stage`,
+      whyLine: firstAutopsy.reason,
+      syntheticMutationLabel: null,
+      reproCommand: `node dist/src/crucible/runner.js audit --run-id ${runId}`,
+      candidateSha: null,
+      gateStatus: "HOLD_REJECTED",
+      jsonlSeq: firstAutopsy.seq,
+      expectedVsObserved: `Reason: ${firstAutopsy.reason}`,
+      eventTrace: [`Recorded at ${firstAutopsy.utcTime} (seq ${firstAutopsy.seq})`],
+      diffPreview: null,
+    };
+  } else {
+    featuredReview = {
+      category: "HONEST_ZERO",
+      badge: "0 Findings · Clean",
+      tone: "neutral",
+      headline: "0 violations or pending code patches to review at 07:00 AM",
+      whyLine: `Evaluated ${mutationsEvaluated} mutation(s), ${witnesses.length} transition witness(es), and ${oracleStreamsChecked.toLocaleString("en-US")} oracle stream(s) with 0 anomalies.`,
+      syntheticMutationLabel: null,
+      reproCommand: `node dist/src/crucible/runner.js audit --run-id ${runId}`,
+      candidateSha: null,
+      gateStatus: "CLEAN_ZERO",
+      jsonlSeq: events.length > 0 ? events[events.length - 1].seq : null,
+      expectedVsObserved: "0 reproduced violations, 0 unverified gaps, 0 rejected candidates.",
+      eventTrace: [],
+      diffPreview: null,
+    };
+  }
 
   const stageStates: Record<CrucibleStep, StageVisualState> = {
     scout: scoutExecuted ? "DONE" : "PENDING",
@@ -437,13 +612,13 @@ export function buildMorningReportModel(
 
   let gateBadgeText = "Sonar Gate: PENDING";
   let gateBadgeTone: "pass" | "pending" | "blocked" = "pending";
-  if (oracleAnomalies > 0 || duplicateStartsAfterDone > 0 || (sonarExecutedCount > 0 && sonarPromotedCount === 0)) {
+  if (oracleAnomalies > 0 || witnessViolationsCount > 0 || duplicateStartsAfterDone > 0 || (sonarExecutedCount > 0 && sonarPromotedCount === 0)) {
     gateBadgeText = "Quality Gate: BLOCKED";
     gateBadgeTone = "blocked";
   } else if (promotedCount > 0) {
     gateBadgeText = "Sonar Quality Gate: OK";
     gateBadgeTone = "pass";
-  } else if (verifiedCount > 0 || oracleSlices.length > 0 || mutationsEvaluated > 0) {
+  } else if (verifiedCount > 0 || witnesses.length > 0 || oracleSlices.length > 0 || mutationsEvaluated > 0) {
     gateBadgeText = "Local Verified · Sonar PENDING";
     gateBadgeTone = "pending";
   }
@@ -494,6 +669,10 @@ export function buildMorningReportModel(
     stageStates,
     completedStages,
     candidates,
+    witnesses,
+    witnessViolationsCount,
+    witnessGapsClosedCount,
+    featuredReview,
     oracleSlices,
     autopsies,
     totalEvents: events.length,
@@ -557,6 +736,85 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
           </div>`;
           })
           .join("");
+
+  const witnessRowsHtml =
+    model.witnesses.length === 0
+      ? `<div class="empty-row">0 transition witness proofs recorded in this run.</div>`
+      : model.witnesses
+          .map((w) => {
+            const stClass =
+              w.witnessStatus === "VIOLATION_CONFIRMED"
+                ? "badge-inline--fail"
+                : w.witnessStatus === "GAP_CLOSED"
+                  ? "badge-inline--pass"
+                  : "badge-inline--pending";
+            const traceHtml = w.eventSummary.length > 0
+              ? `<span>Events: <code>${escapeHtml(w.eventSummary.join(" -> "))}</code></span>`
+              : "";
+            return `
+          <div class="oracle-row">
+            <div class="oracle-row__main">
+              <code class="branch-name">${escapeHtml(w.pair)}</code>
+              <span class="branch-meta">key <code>${escapeHtml(w.witnessKey)}</code> · ${escapeHtml(w.boundary)} / ${escapeHtml(w.stockBucket)} · ${escapeHtml(w.transformId)} · seq <code>#${w.seq}</code></span>
+              <details class="row-details">
+                <summary>Before/after, invariant &amp; repro</summary>
+                <div class="row-details__body">
+                  ${traceHtml}
+                  <span>Stock: <code>${escapeHtml(w.stockSummary)}</code></span>
+                  <span>Expected: ${escapeHtml(w.expectedSummary)}</span>
+                  <span>Observed: ${escapeHtml(w.observedSummary)}</span>
+                  <span>Repro: <code>${escapeHtml(w.reproCommand)}</code></span>
+                </div>
+              </details>
+            </div>
+            <div class="queue-row__actions">
+              <span class="badge-inline ${stClass}">${escapeHtml(w.witnessStatus)}</span>
+              <button type="button" class="btn-outline btn-copy" data-copy="${escapeHtml(w.reproCommand)}">Copy repro</button>
+            </div>
+          </div>`;
+          })
+          .join("");
+
+  const fr = model.featuredReview;
+  const frToneClass =
+    fr.tone === "fail"
+      ? "badge-inline--fail"
+      : fr.tone === "pass"
+        ? "badge-inline--pass"
+        : fr.tone === "pending"
+          ? "badge-inline--pending"
+          : "badge-inline--neutral";
+  const featuredOrderHtml = `
+    <section class="panel panel--featured" aria-labelledby="featured-order-heading">
+      <div class="panel__head">
+        <h2 class="panel__title" id="featured-order-heading">One Order to Review at 07:00 AM</h2>
+        <span class="badge-inline ${frToneClass}">${escapeHtml(fr.badge)}</span>
+      </div>
+      <div class="featured-body">
+        <div class="featured-top">
+          <div class="featured-copy">
+            <p class="featured-headline">${escapeHtml(fr.headline)}</p>
+            <p class="featured-why">${escapeHtml(fr.whyLine)}</p>
+            ${fr.syntheticMutationLabel ? `<p class="featured-synth">${escapeHtml(fr.syntheticMutationLabel)}</p>` : ""}
+          </div>
+          <div class="featured-actions">
+            <button type="button" class="btn-outline btn-copy" data-copy="${escapeHtml(fr.reproCommand)}">Copy repro command</button>
+          </div>
+        </div>
+        <details class="row-details">
+          <summary>Inspect event trace, expected vs observed, Gate &amp; JSONL seq</summary>
+          <div class="row-details__body">
+            <span>Gate: <code>${escapeHtml(fr.gateStatus)}</code></span>
+            ${fr.candidateSha ? `<span>Candidate SHA: <code>${escapeHtml(fr.candidateSha.slice(0, 12))}</code></span>` : ""}
+            ${fr.jsonlSeq !== null ? `<span>JSONL seq: <code>#${fr.jsonlSeq}</code></span>` : ""}
+            <span>Repro: <code>${escapeHtml(fr.reproCommand)}</code></span>
+            <span>${escapeHtml(fr.expectedVsObserved)}</span>
+            ${fr.eventTrace.length > 0 ? `<span>Trace: <code>${escapeHtml(fr.eventTrace.join(" -> "))}</code></span>` : ""}
+            ${fr.diffPreview ? `<pre class="diff-preview">${escapeHtml(fr.diffPreview)}</pre>` : ""}
+          </div>
+        </details>
+      </div>
+    </section>`;
 
   const oracleRowsHtml =
     model.oracleSlices.length === 0
@@ -832,6 +1090,58 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
       flex-direction: column;
     }
 
+    .panel--featured {
+      margin-bottom: 24px;
+      border-left: 3px solid var(--ink-primary);
+    }
+
+    .featured-body {
+      padding: 18px 22px 20px;
+    }
+
+    .featured-top {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    .featured-copy {
+      min-width: 0;
+      flex: 1 1 240px;
+      max-width: 100%;
+    }
+
+    .featured-headline {
+      margin: 0;
+      font-size: 15.5px;
+      font-weight: 600;
+      color: var(--ink-primary);
+      overflow-wrap: anywhere;
+    }
+
+    .featured-why {
+      margin: 6px 0 0;
+      font-size: 13.5px;
+      color: #334155;
+      overflow-wrap: anywhere;
+    }
+
+    .featured-synth {
+      margin: 6px 0 0;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--amber);
+    }
+
+    .featured-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
     .panel__head {
       display: flex;
       align-items: center;
@@ -939,12 +1249,20 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
       font-size: 12px;
       color: var(--ink-secondary);
       max-width: 100%;
+      overflow-wrap: anywhere;
+    }
+
+    .row-details__body span {
+      max-width: 100%;
+      overflow-wrap: anywhere;
     }
 
     .row-details__body code {
       font-family: var(--mono);
       color: var(--ink-primary);
       font-size: 11.5px;
+      overflow-wrap: anywhere;
+      word-break: break-word;
     }
 
     .diff-preview {
@@ -1285,7 +1603,8 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
       }
 
       .kpi-value {
-        font-size: 20px;
+        font-size: 17px;
+        white-space: normal;
       }
 
       .main-grid {
@@ -1369,6 +1688,8 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
       </div>
     </section>
 
+    ${featuredOrderHtml}
+
     <div class="main-grid">
       <div class="left-stack">
         <section class="panel" aria-labelledby="queue-heading">
@@ -1378,6 +1699,16 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
           </div>
           <div class="queue-list">
             ${candidateRowsHtml}
+          </div>
+        </section>
+
+        <section class="panel" aria-labelledby="witness-heading">
+          <div class="panel__head">
+            <h2 class="panel__title" id="witness-heading">Transition Witness Proofs</h2>
+            <span class="panel__meta">${model.witnesses.length} total · ${model.witnessViolationsCount} repro violations · ${model.witnessGapsClosedCount} gaps closed</span>
+          </div>
+          <div class="queue-list">
+            ${witnessRowsHtml}
           </div>
         </section>
 

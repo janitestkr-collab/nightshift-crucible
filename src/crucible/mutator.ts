@@ -225,8 +225,15 @@ function isInsideAsyncFunction(node: ts.Node): boolean {
 }
 
 function isInsideForHeader(node: ts.Node): boolean {
+  let prev: ts.Node = node;
   for (let cur: ts.Node | undefined = node.parent; cur !== undefined; cur = cur.parent) {
-    if (ts.isForStatement(cur) && (cur.initializer === node || cur.incrementor === node)) return true;
+    if (
+      ts.isForStatement(cur) &&
+      (cur.initializer === prev || cur.condition === prev || cur.incrementor === prev)
+    ) {
+      return true;
+    }
+    prev = cur;
   }
   return false;
 }
@@ -269,7 +276,7 @@ export function discoverMutationSites(
   const absFiles = targetFiles.map((f) => path.resolve(rootDir, f));
   const program = ts.createProgram(absFiles, compilerOptions);
   const checker = program.getTypeChecker();
-  const checkOverlay = createOverlayTypeChecker(program, compilerOptions);
+  const checkOverlay = filterTypeErrors ? createOverlayTypeChecker(program, compilerOptions) : null;
   const sites: MutationSite[] = [];
   const seenOutputs = new Set<string>();
   let skippedTypeErrors = 0;
@@ -285,7 +292,7 @@ export function discoverMutationSites(
     const outputHash = sha256Hex(mutatedSource);
     const dedupKey = `${relPath}:${outputHash}`;
     if (seenOutputs.has(dedupKey)) { deduplicated += 1; return; }
-    if (filterTypeErrors && (kind === "M2" || kind === "M3") && checkOverlay(sf.fileName, mutatedSource).length > 0) {
+    if (checkOverlay !== null && (kind === "M2" || kind === "M3") && checkOverlay(sf.fileName, mutatedSource).length > 0) {
       skippedTypeErrors += 1;
       return;
     }

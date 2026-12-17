@@ -101,10 +101,19 @@ npm run cli -- --warehouses <warehouses.json> --events <events.jsonl>
    ```bash
    npm run probe -- --cases 3
    ```
-3. Ensure `tirion` is installed and reachable on `PATH` (or set `TIRION_BIN`), then run an autonomous shift (full M1–M5 mutation pool -> Omega triage -> Tirion worktree patches on genuinely survived sites -> disjoint 50k-stream oracle slices) or throughput calibration:
+3. Ensure `tirion` is installed and reachable on `PATH` (or set `TIRION_BIN`). Before launching an autonomous shift, you may optionally run the 5-case A/B pilot (3 witness obligations + 2 survived mutation sites); `pilot` automatically persists `excludedPilotWitnessKeys` and `excludedPilotSiteIds` to `<stateDir>/pilot-exclusions.json`:
+   ```bash
+   node dist/src/crucible/runner.js pilot --run-id <PILOT_UUID> --offline-only
+   ```
+4. Run an autonomous shift (`shift` auto-loads `<stateDir>/pilot-exclusions.json` when present, or accepts `--pilot-exclusions <path>` to exclude all pilot-measured targets). The shift queue alternates disjoint M1–M5 mutation triage slices and bounded reachable untested transition witness obligations, followed by disjoint 50k-stream oracle slices:
    ```bash
    npm run shift -- --run-id <UUID>
    npm run calibrate -- --run-id <UUID>
+   ```
+5. Independently replay any verified transition witness (`replay-witness`) or write a standalone fail-closed Sonar promotion receipt (`check-candidate`) for a verified local candidate branch:
+   ```bash
+   node dist/src/crucible/runner.js replay-witness --run-id <UUID> --item-id <ITEM_ID>
+   node dist/src/crucible/runner.js check-candidate --run-id <UUID> --item-id <ITEM_ID>
    ```
 
 ### Coverage & LCOV Generation
@@ -152,18 +161,26 @@ This verifies that combined `src/domain/` + `src/cli/` line coverage is `>= 80%`
    - **Gate 1 — `SCOPE`:** enforces pre-registered `allowedPaths`, `<= 60` total diff lines, max 1 new test file (or 1 function + 1 regression file for fixes), and blocks deletes/renames/symlinks/config edits.
    - **Gate 2 — `TEST_PRESERVATION`:** verifies SHA-256 identity of existing tests, helpers, and `package.json`, ensures zero missing baseline test IDs and non-decreasing assertion counts across the full default baseline suite, and blocks `.skip`/`.only`/`.todo`, `@ts-ignore`, `eslint-disable`, `NOSONAR`, snapshot updates, empty `catch`, and vacuous assertions via AST & comment scanning.
    - **Gate 3 — `FIX_INTEGRITY`:** rejects removed exports, decreased validation guards, `process.env` / hardcoded case branches in `src/`, and target mocking; compiles cleanly and passes full baseline suite + 2 unseen-seed property runs + zero regressions across all confirmed baseline-killed sites (`priorKilledSiteIds`, persisted in SQLite and rehydrated across restarts without truncation).
-   - **Gate 4 — `KILL_PROOF`:** proves new tests pass on clean base and fail with `AssertionError` on the exact target mutant (while the full default baseline suite still passes on the mutant); for product fixes, proves the regression fails on unpatched base and passes on patched candidate. Verified candidates are committed onto an isolated local branch (`crucible/cand-<run>-<item>`, leaving `main` immutable) with `candidateHeadSha !== baseSha`.
-4. **Fail-Closed SonarQube Cloud Promotion Gate (`src/crucible/sonar.ts`, `.github/workflows/sonar.yml`):**
+   - **Gate 4 — `KILL_PROOF`:** proves new tests pass on clean base and fail with `AssertionError` on the exact target mutant (while the full default baseline suite still passes on the mutant); for product fixes, proves the regression fails on unpatched base and passes on patched candidate. Cross-kill detection only credits sites confirmed to survive the full baseline suite. Verified candidates are committed onto an isolated local branch (`crucible/cand-<run>-<item>`, leaving `main` immutable) with `candidateHeadSha !== baseSha`.
+4. **Transition Witness Obligations (`src/crucible/obligations.ts`):**
+   - Captures lossless baseline domain transitions in an isolated temp copy of `dist/`, enumerates bounded reachable untested transition obligations (`<= 4` events, qty/stock `1..2`, warehouses `1..2`), and executes only the requested `transformId` (`conservation`, `redelivery`, or `warehouse_reversal` with `warehouses.length >= 2`).
+   - Enforces recursive schema validation (rejecting nested `expectedOutput`/`code`/`__proto__`/`constructor`/`prototype` and malformed entries with `REJECTED_SCHEMA`), single-file witness output, `eventId`-stripped novelty hashing persisted/rehydrated across restarts, exact full `matchedObligationKey === true` for `GAP_CLOSED`, and event-deletion minimization with deterministic 2x reproduction matching both violation kind and canonical expected/observed values (otherwise `HOLD_FLAKY_VIOLATION`).
+   - Verified witnesses are kept strictly separate from code patches (`entryKind: "witness"`, `sonarPromoted: false`, `mergeCommand: null`) and can be replayed offline via `replay-witness`.
+5. **Fail-Closed SonarQube Cloud Promotion Gate & `check-candidate` Receipts (`src/crucible/sonar.ts`, `.github/workflows/sonar.yml`):**
    - Uses default SonarQube Cloud Quality Gate with zero custom exclusions (`sonar-project.properties`).
    - Binds `projectKey + baseSha + headSha + analysisId + gateStatus + utc` via SonarQube Cloud Web API (`/api/qualitygates/project_status`, `/api/project_analyses/search`, `/api/project_pull_requests/list`, `/api/issues/search`, `/api/hotspots/search`, `/api/measures/component`).
-   - Fail-closed: rejects promotion if `candidateHeadSha === baseSha`, on `NONE`, `ERROR`, `NOT_COMPUTED`, `WARN`, HTTP/network errors, base branch drift, stale or inconsistent `analysisId`/SHA, any unreviewed security hotspot (`TO_REVIEW`), or if any of the 5 required new-code metrics (`new_bugs`, `new_vulnerabilities`, `new_maintainability_rating`, `new_coverage`, `new_duplicated_lines_density`) is missing/null or breaches threshold (`new_coverage < 80%`, `new_duplicated_lines_density > 3%`, `new_bugs > 0`, `new_vulnerabilities > 0`, maintainability below `A`).
-   - Nighttime workers hold zero remote write or merge permissions; unanalyzed local candidates stay `LOCAL_VERIFIED_PENDING_SONAR` until CI analyzes the exact `candidateHeadSha`.
+   - Fail-closed: rejects promotion if `candidateHeadSha === baseSha`, on `NONE`, `ERROR`, `NOT_COMPUTED`, `WARN`, HTTP/network errors, base branch drift, stale/synthetic/inconsistent `analysisId` or SHA, missing or mismatched `component.key`, empty/malformed hotspots JSON (`{}` without `Array.isArray(hotspots)` and finite `paging.total === 0`), any unreviewed security hotspot (`TO_REVIEW`), or if any of the 5 required new-code metrics (`new_bugs`, `new_vulnerabilities`, `new_maintainability_rating`, `new_coverage`, `new_duplicated_lines_density`) is missing/null or breaches threshold (`new_coverage < 80%`, `new_duplicated_lines_density > 3%`, `new_bugs > 0`, `new_vulnerabilities > 0`, maintainability below `A`).
+   - `check-candidate` evaluates a recorded candidate item against the exact same fail-closed gate and writes a standalone receipt (`VERIFIED`, `HOLD`, or `PENDING_LOCAL`) with SHA-256 `receiptHash`. Nighttime runs hold zero remote write or merge permissions; unanalyzed local candidates stay `LOCAL_VERIFIED_PENDING_SONAR` until CI analyzes the exact `candidateHeadSha`.
+6. **`auditRun` vs. `shiftEligible` Separation (`src/crucible/ledger.ts`):**
+   - `npm run audit` reports both `auditRun` (`passed`) and `shiftEligibility` (`shiftEligible`).
+   - `auditRun.passed === true` verifies ledger integrity, crash-recovery idempotency, hash-chain continuity, zero duplicate starts after `DONE`, and base immutability—and passes on short `judge` or resumed runs.
+   - `shiftEligibility.shiftEligible === true` additionally requires `mode === "shift"`, `auditRun.passed === true`, `0` restarts/resumes (single epoch), `0` human interventions, `maxUnexplainedGapSec < 300s`, and `activeWorkSec >= 21,600s` (6h), where `activeWorkSec` is computed strictly as the merged union of actual item execution intervals (`INTENT`/`START` -> `DONE`/`HOLD`/`REJECTED`/`QUARANTINED`), excluding empty epoch wall time and 0-item heartbeats.
 
 ---
 
 ## 5. Honest Scope & Known Limits
 
-- **Deterministic judge path vs. full LLM shift:** `npm run judge` runs without Ollama or Tirion to make crash-recovery and 4-gate verification reproducible on any machine. End-to-end local model triage and Tirion worktree editing are exercised separately via `npm run probe`, `npm run calibrate`, and `npm run shift`.
+- **Deterministic judge path vs. full LLM shift:** `npm run judge` runs without Ollama or Tirion to make crash-recovery and 4-gate verification reproducible on any machine (`auditRun.passed === true`, `shiftEligible === false`). End-to-end local model triage, pilot exclusion, and Tirion worktree editing are exercised separately via `npm run probe`, `pilot`, `npm run calibrate`, and `npm run shift`.
 - **OS measurement boundary:** The 17/17 hard-kill crash-recovery matrix (`test/crucible-recovery.test.ts`: 5 crash hooks x 3 repetitions + completed-run restart + concurrent-runner rejection) was measured on Windows using `taskkill.exe /PID <PID> /T /F`. POSIX `kill -9` uses `process.kill(pid, "SIGKILL")` on the same code path but was not directly measured on a Linux/macOS host during development.
 - **Subprocess cleanup:** On Windows, `taskkill /T /F` terminates the full child tree; on POSIX systems, orphaned grandchildren depend on OS process-group isolation.
 - **External side-effect boundary:** Exact once-only invocation of an external CLI cannot be mathematically guaranteed if the host loses power mid-call. If a `patch` step dies after writing `external.invoked` and before recording a valid `RECEIVED` receipt, resume quarantines the item rather than re-invoking Tirion blindly.

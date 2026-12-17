@@ -9,7 +9,7 @@ export const CRUCIBLE_STEPS = ["scout", "plan", "patch", "verify", "gate", "hand
 export type CrucibleStep = (typeof CRUCIBLE_STEPS)[number];
 
 export type StepStatus = "INTENT" | "RECEIVED" | "DONE" | "REJECTED" | "QUARANTINED" | "HOLD";
-export type QueueItemKind = "mutation" | "classify" | "patch" | "oracle_slice";
+export type QueueItemKind = "mutation" | "witness" | "classify" | "patch" | "oracle_slice";
 export type QueueItemState = "PENDING" | "ACTIVE" | "DONE" | "REJECTED" | "QUARANTINED" | "HOLD";
 export type EventRole = CrucibleStep | "system" | "oracle";
 export type EventPhase =
@@ -153,6 +153,19 @@ export interface AuditReport {
   readonly failures: readonly string[];
 }
 
+export interface ShiftEligibilityReport {
+  readonly runId: string;
+  readonly shiftEligible: boolean;
+  readonly auditPassed: boolean;
+  readonly mode: string;
+  readonly activeWorkSec: number;
+  readonly wallSpanSec: number;
+  readonly restarts: number;
+  readonly humanInterventions: number;
+  readonly maxUnexplainedGapSec: number;
+  readonly reasons: readonly string[];
+}
+
 export class ConcurrentRunError extends Error {
   readonly code = "CONCURRENT_RUN_LOCKED";
   constructor(runId: string, activePid: number) {
@@ -219,6 +232,28 @@ export function computeItemId(
   policyHash: string
 ): string {
   return canonicalHash([baseSha, kind, targetKey, seed, policyHash]);
+}
+
+export function extractQueueSlotSignature(q: QueueItemSeed): Record<string, unknown> {
+  const rawCands = Array.isArray(q.payload?.triageCandidates)
+    ? (q.payload.triageCandidates as Array<Record<string, unknown>>)
+    : [];
+  const candidates = rawCands.map((c) => ({
+    targetId: typeof c.targetId === "string" ? c.targetId : "",
+    allowedProperties: Array.isArray(c.allowedProperties)
+      ? c.allowedProperties.filter((p): p is string => typeof p === "string")
+      : [],
+  }));
+  return {
+    itemId: q.itemId,
+    kind: q.kind,
+    targetKey: q.targetKey,
+    candidates,
+  };
+}
+
+export function computeQueueManifestHash(queue: readonly QueueItemSeed[]): string {
+  return canonicalHash(queue.map(extractQueueSlotSignature));
 }
 
 export function computeIdempotencyKey(
@@ -540,8 +575,13 @@ export class CrucibleLedger {
     monoElapsedS: number;
   }): AcquireRunResult {
     const now = new Date().toISOString();
-    const initialInputJson = canonicalJson(params.initialInput);
-    const initialInputHash = canonicalHash(params.initialInput);
+    const queueManifestHash = computeQueueManifestHash(params.queue);
+    const effectiveInitialInput =
+      "queueManifestHash" in params.initialInput
+        ? params.initialInput
+        : { ...params.initialInput, queueManifestHash };
+    const initialInputJson = canonicalJson(effectiveInitialInput);
+    const initialInputHash = canonicalHash(effectiveInitialInput);
 
     return this.runTx(() => {
       const existing = this.db
@@ -726,14 +766,40 @@ export class CrucibleLedger {
 
   /**
    * Rehydrate cumulative run progress directly from persisted SQLite step_results so
-   * crash-resumed runs never reset prior confirmed baseline-killed sites or Tirion patch budgets.
+   * crash-resumed runs never reset prior confirmed baseline-killed sites, cross-killed sites,
+   * per-site/per-key attempt caps, or Tirion patch budgets.
    */
-  rehydrateRunProgress(runId: string): {
+  rehydrateRunProgress(
+    runId: string,
+    opts?: { readonly excludeItemId?: string }
+  ): {
     readonly confirmedKilledSiteIds: readonly string[];
+    readonly confirmedSurvivedSiteIds: readonly string[];
+    readonly crossKilledSiteIds: readonly string[];
+    readonly attemptedSiteIds: readonly string[];
+    readonly attemptedWitnessKeys: readonly string[];
+    readonly seenWitnessInputHashes: readonly string[];
+    readonly acceptedPatchRecords: ReadonlyArray<{
+      readonly siteId: string;
+      readonly propertyId: string | null;
+      readonly diffHash: string;
+    }>;
     readonly tirionPatchAttempts: number;
   } {
     const killedSiteIds: string[] = [];
     const seenKilled = new Set<string>();
+    const survivedSiteIds: string[] = [];
+    const seenSurvived = new Set<string>();
+    const crossKilledSiteIds: string[] = [];
+    const seenCrossKilled = new Set<string>();
+    const seenWitnessInputHashes: string[] = [];
+    const seenWitnessInputHashSet = new Set<string>();
+    const acceptedPatchRecords: Array<{
+      readonly siteId: string;
+      readonly propertyId: string | null;
+      readonly diffHash: string;
+    }> = [];
+
     const scoutRows = this.db
       .prepare(
         `SELECT output_json FROM step_results
@@ -745,11 +811,35 @@ export class CrucibleLedger {
     for (const row of scoutRows) {
       try {
         const parsed = JSON.parse(row.output_json) as Record<string, unknown>;
+        if (Array.isArray(parsed.scoutKilledSiteIds)) {
+          for (const rawId of parsed.scoutKilledSiteIds) {
+            if (typeof rawId === "string" && rawId.trim().length > 0 && !seenKilled.has(rawId.trim())) {
+              const id = rawId.trim();
+              seenKilled.add(id);
+              killedSiteIds.push(id);
+            }
+          }
+        }
+        if (Array.isArray(parsed.scoutSurvivedSiteIds)) {
+          for (const rawId of parsed.scoutSurvivedSiteIds) {
+            if (typeof rawId === "string" && rawId.trim().length > 0 && !seenSurvived.has(rawId.trim())) {
+              const id = rawId.trim();
+              seenSurvived.add(id);
+              survivedSiteIds.push(id);
+            }
+          }
+        }
         if (parsed.scoutStatus === "killed" && typeof parsed.siteId === "string") {
           const id = parsed.siteId.trim();
           if (id.length > 0 && !seenKilled.has(id)) {
             seenKilled.add(id);
             killedSiteIds.push(id);
+          }
+        } else if (parsed.scoutStatus === "survived" && typeof parsed.siteId === "string") {
+          const id = parsed.siteId.trim();
+          if (id.length > 0 && !seenSurvived.has(id)) {
+            seenSurvived.add(id);
+            survivedSiteIds.push(id);
           }
         }
       } catch {
@@ -757,7 +847,66 @@ export class CrucibleLedger {
       }
     }
 
+    const verifyRows = this.db
+      .prepare(
+        `SELECT item_id, output_json FROM step_results
+         WHERE run_id = ? AND step = 'verify' AND status IN ('RECEIVED', 'DONE') AND output_json IS NOT NULL
+         ORDER BY rowid ASC`
+      )
+      .all(runId) as Array<{ item_id: string; output_json: string }>;
+    for (const row of verifyRows) {
+      try {
+        const parsed = JSON.parse(row.output_json) as Record<string, unknown>;
+        if (Array.isArray(parsed.crossKilledSiteIds)) {
+          for (const rawId of parsed.crossKilledSiteIds) {
+            if (typeof rawId === "string" && rawId.trim().length > 0 && !seenCrossKilled.has(rawId.trim())) {
+              const id = rawId.trim();
+              seenCrossKilled.add(id);
+              crossKilledSiteIds.push(id);
+            }
+          }
+        }
+        if (opts?.excludeItemId === undefined || row.item_id !== opts.excludeItemId) {
+          const wEval =
+            parsed.witnessEval && typeof parsed.witnessEval === "object"
+              ? (parsed.witnessEval as Record<string, unknown>)
+              : null;
+          const wHash =
+            typeof parsed.witnessInputHash === "string"
+              ? parsed.witnessInputHash.trim()
+              : typeof wEval?.inputHash === "string"
+                ? wEval.inputHash.trim()
+                : "";
+          if (wHash.length > 0 && (parsed.verified === true || wEval?.valid === true) && !seenWitnessInputHashSet.has(wHash)) {
+            seenWitnessInputHashSet.add(wHash);
+            seenWitnessInputHashes.push(wHash);
+          }
+          if (parsed.verified === true && parsed.isCodePatch === true && typeof parsed.diffHash === "string" && parsed.diffHash.trim().length > 0) {
+            const siteId =
+              typeof parsed.siteId === "string"
+                ? parsed.siteId.trim()
+                : typeof parsed.selectedTargetId === "string"
+                  ? parsed.selectedTargetId.trim()
+                  : "";
+            const propertyId =
+              typeof parsed.selectedPropertyId === "string" && parsed.selectedPropertyId.trim().length > 0
+                ? parsed.selectedPropertyId.trim()
+                : null;
+            acceptedPatchRecords.push({
+              siteId,
+              propertyId,
+              diffHash: parsed.diffHash.trim(),
+            });
+          }
+        }
+      } catch {
+        // Ignore malformed output_json.
+      }
+    }
+
     const attemptedItemIds = new Set<string>();
+    const attemptedSiteIdSet = new Set<string>();
+    const attemptedWitnessKeySet = new Set<string>();
     const patchRows = this.db
       .prepare(
         `SELECT item_id, status, output_json, artifact_dir FROM step_results
@@ -772,31 +921,57 @@ export class CrucibleLedger {
     }>;
 
     for (const row of patchRows) {
-      if (row.status === "QUARANTINED") {
-        attemptedItemIds.add(row.item_id);
-        continue;
-      }
+      let parsed: Record<string, unknown> | null = null;
       if (row.output_json !== null) {
         try {
-          const parsed = JSON.parse(row.output_json) as Record<string, unknown>;
-          if (parsed.tirionAttempt === true) {
-            attemptedItemIds.add(row.item_id);
-            continue;
-          }
+          parsed = JSON.parse(row.output_json) as Record<string, unknown>;
         } catch {
-          // Ignore malformed output_json.
+          parsed = null;
         }
       }
-      if (row.status === "INTENT" && row.artifact_dir !== null) {
-        const marker = path.join(row.artifact_dir, "external.invoked");
-        if (fs.existsSync(marker)) {
-          attemptedItemIds.add(row.item_id);
+      const isTirionAttempt =
+        row.status === "QUARANTINED" ||
+        parsed?.tirionAttempt === true ||
+        (row.status === "INTENT" &&
+          row.artifact_dir !== null &&
+          fs.existsSync(path.join(row.artifact_dir, "external.invoked")));
+      const isExecutedPatch =
+        isTirionAttempt ||
+        (row.status !== "INTENT" && parsed?.stageExecuted === true && parsed?.patchSkipped !== true);
+
+      if (isTirionAttempt) {
+        attemptedItemIds.add(row.item_id);
+      }
+      if (isExecutedPatch && (opts?.excludeItemId === undefined || row.item_id !== opts.excludeItemId)) {
+        const siteIdVal =
+          typeof parsed?.siteId === "string"
+            ? parsed.siteId.trim()
+            : typeof parsed?.selectedTargetId === "string" && parsed?.isCodePatch === true
+              ? parsed.selectedTargetId.trim()
+              : "";
+        if (siteIdVal.length > 0) {
+          attemptedSiteIdSet.add(siteIdVal);
+        }
+        const witnessKeyVal =
+          typeof parsed?.witnessKey === "string"
+            ? parsed.witnessKey.trim()
+            : typeof parsed?.selectedTargetId === "string" && parsed?.witnessCandidateJson !== undefined
+              ? parsed.selectedTargetId.trim()
+              : "";
+        if (witnessKeyVal.length > 0) {
+          attemptedWitnessKeySet.add(witnessKeyVal);
         }
       }
     }
 
     return {
       confirmedKilledSiteIds: killedSiteIds,
+      confirmedSurvivedSiteIds: survivedSiteIds,
+      crossKilledSiteIds,
+      attemptedSiteIds: Array.from(attemptedSiteIdSet),
+      attemptedWitnessKeys: Array.from(attemptedWitnessKeySet),
+      seenWitnessInputHashes,
+      acceptedPatchRecords,
       tirionPatchAttempts: attemptedItemIds.size,
     };
   }
@@ -1618,6 +1793,92 @@ export class CrucibleLedger {
     };
   }
 
+  /**
+   * Separates integrity audit (auditRun) from official 6-hour unattended shift eligibility (R06).
+   * Short runs, non-shift runs (judge/calibrate/pilot), resumed runs, human interventions,
+   * or unexplained >= 5 minute gaps MUST evaluate shiftEligible = false even when auditRun passes.
+   */
+  evaluateShiftEligibility(
+    runId: string,
+    repoDir: string,
+    jsonlPath: string,
+    opts?: { readonly minActiveSec?: number; readonly maxGapSec?: number }
+  ): ShiftEligibilityReport {
+    const minActiveSec = opts?.minActiveSec ?? 21_600;
+    const maxGapSec = opts?.maxGapSec ?? 300;
+    const audit = this.auditRun(runId, repoDir, jsonlPath);
+    const run = this.getRun(runId);
+    const events = this.listEvents(runId);
+    const reasons: string[] = [];
+
+    if (!audit.passed) {
+      reasons.push(...audit.failures.map((f) => `auditRun failed: ${f}`));
+    }
+
+    const mode = run?.mode ?? "unknown";
+    if (mode !== "shift") {
+      reasons.push(`Mode "${mode}" is not an unattended "shift" run.`);
+    }
+
+    let restarts = 0;
+    let humanInterventions = 0;
+    let maxUnexplainedGapSec = 0;
+    const epochSet = new Set<number>();
+
+    const firstMs = events.length > 0 ? Date.parse(events[0].utc) : NaN;
+    const lastMs = events.length > 0 ? Date.parse(events[events.length - 1].utc) : NaN;
+    const wallSpanSec =
+      Number.isFinite(firstMs) && Number.isFinite(lastMs) && lastMs >= firstMs
+        ? (lastMs - firstMs) / 1000
+        : 0;
+
+    let prevEventMs: number | null = null;
+    for (const ev of events) {
+      epochSet.add(ev.epoch);
+      if (ev.phase === "RUN_RESUME") restarts += 1;
+      if (ev.humanIntervention) humanInterventions += 1;
+      const ts = Date.parse(ev.utc);
+      if (prevEventMs !== null && Number.isFinite(ts) && ts >= prevEventMs) {
+        const gapSec = (ts - prevEventMs) / 1000;
+        const accountedWorkSec = Math.max(0, Number(ev.elapsedMs ?? 0)) / 1000;
+        const unexplained = Math.max(0, gapSec - accountedWorkSec);
+        if (unexplained > maxUnexplainedGapSec) {
+          maxUnexplainedGapSec = unexplained;
+        }
+      }
+      if (Number.isFinite(ts)) {
+        prevEventMs = ts;
+      }
+    }
+    const activeWorkSec = computeMergedActiveWorkSeconds(events);
+
+    if (restarts > 0 || epochSet.size > 1) {
+      reasons.push(`Run was resumed across ${Math.max(epochSet.size, restarts + 1)} epochs (restarts=${restarts}); continuous single-epoch run required.`);
+    }
+    if (humanInterventions > 0) {
+      reasons.push(`Detected ${humanInterventions} human intervention(s); 0 required.`);
+    }
+    if (maxUnexplainedGapSec >= maxGapSec) {
+      reasons.push(`Unexplained gap of ${maxUnexplainedGapSec.toFixed(1)}s reached/exceeded ${maxGapSec}s limit.`);
+    }
+    if (activeWorkSec < minActiveSec) {
+      reasons.push(`Active work ${activeWorkSec.toFixed(1)}s is below required ${minActiveSec}s (6h) unattended floor.`);
+    }
+
+    return {
+      runId,
+      shiftEligible: reasons.length === 0,
+      auditPassed: audit.passed,
+      mode,
+      activeWorkSec: Number(activeWorkSec.toFixed(3)),
+      wallSpanSec: Number(wallSpanSec.toFixed(3)),
+      restarts,
+      humanInterventions,
+      maxUnexplainedGapSec: Number(maxUnexplainedGapSec.toFixed(3)),
+      reasons,
+    };
+  }
+
   close(): void {
     if (!this.closed) {
       this.closed = true;
@@ -1666,4 +1927,75 @@ export class CrucibleLedger {
       elapsedMs: Number(r.elapsed_ms),
     };
   }
+}
+
+export function computeMergedActiveWorkSeconds(events: readonly LedgerEvent[]): number {
+  let currentEpoch: number | null = null;
+  let lastEpochTs: number | null = null;
+  const openWorkSpans = new Map<string, number>();
+  const workIntervals: Array<[number, number]> = [];
+
+  for (const ev of events) {
+    const ts = Date.parse(ev.utc);
+    if (currentEpoch !== null && (ev.epoch !== currentEpoch || ev.phase === "RUN_RESUME")) {
+      if (lastEpochTs !== null) {
+        for (const startMs of openWorkSpans.values()) {
+          if (lastEpochTs >= startMs) {
+            workIntervals.push([startMs, lastEpochTs]);
+          }
+        }
+      }
+      openWorkSpans.clear();
+      currentEpoch = ev.epoch;
+      lastEpochTs = Number.isFinite(ts) ? ts : null;
+    } else if (currentEpoch === null) {
+      currentEpoch = ev.epoch;
+    }
+
+    if (Number.isFinite(ts)) {
+      lastEpochTs = ts;
+    }
+
+    if (ev.itemId !== null && ev.role !== "system" && Number.isFinite(ts)) {
+      const spanKey = ev.key ?? `${ev.itemId}:${ev.role}`;
+      if (ev.phase === "INTENT" || ev.phase === "START") {
+        const existingStart = openWorkSpans.get(spanKey);
+        if (existingStart === undefined || ts < existingStart) {
+          openWorkSpans.set(spanKey, ts);
+        }
+      } else if (
+        ev.phase === "DONE" ||
+        ev.phase === "HOLD" ||
+        ev.phase === "REJECTED" ||
+        ev.phase === "QUARANTINED"
+      ) {
+        const startMs = openWorkSpans.get(spanKey);
+        if (startMs !== undefined) {
+          openWorkSpans.delete(spanKey);
+          if (ts >= startMs) {
+            workIntervals.push([startMs, ts]);
+          }
+        }
+      }
+    }
+  }
+
+  workIntervals.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  let mergedWorkMs = 0;
+  if (workIntervals.length > 0) {
+    let curStart = workIntervals[0][0];
+    let curEnd = workIntervals[0][1];
+    for (let i = 1; i < workIntervals.length; i += 1) {
+      const [s, e] = workIntervals[i];
+      if (s <= curEnd) {
+        curEnd = Math.max(curEnd, e);
+      } else {
+        mergedWorkMs += curEnd - curStart;
+        curStart = s;
+        curEnd = e;
+      }
+    }
+    mergedWorkMs += curEnd - curStart;
+  }
+  return mergedWorkMs / 1000;
 }

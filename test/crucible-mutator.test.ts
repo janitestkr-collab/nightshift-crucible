@@ -131,3 +131,39 @@ test("mutator: excludes impure call/assignment/update RHS in M2 and non-integer 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("mutator: isInsideForHeader excludes all 3 additions in for(let i=a+1; i<a+4; i=i+1) while keeping body additions", () => {
+  const rootDir = process.cwd();
+  const tmpParent = path.resolve(process.env.CRUCIBLE_TMP_DIR ?? os.tmpdir());
+  fs.mkdirSync(tmpParent, { recursive: true });
+  const tmpDir = fs.mkdtempSync(path.join(tmpParent, "crucible-mut-forhdr-"));
+  try {
+    const sampleFile = path.join(tmpDir, "forhdr.ts");
+    fs.writeFileSync(
+      sampleFile,
+      [
+        "export function sumLoop(a: number): number {",
+        "  let sum = 0;",
+        "  for (let i = a + 1; i < a + 4; i = i + 1) {",
+        "    sum = sum + i;",
+        "  }",
+        "  return sum;",
+        "}",
+      ].join("\n"),
+      "utf8"
+    );
+    const cOpts = loadProjectCompilerOptions(rootDir);
+    const res = discoverMutationSites(tmpDir, ["forhdr.ts"], cOpts, true);
+    const m4Sites = res.sites.filter((s) => s.kind === "M4");
+
+    const headerAdditions = m4Sites.filter((s) => s.line === 3);
+    const bodyAdditions = m4Sites.filter((s) => s.line === 4);
+
+    assert.equal(headerAdditions.length, 0, `Expected 0/3 M4 additions in for header (line 3), got ${headerAdditions.length}`);
+    assert.equal(bodyAdditions.length, 1, `Expected 1 M4 addition in for body (line 4), got ${bodyAdditions.length}`);
+    assert.equal(bodyAdditions[0].originalText, "+");
+    assert.equal(bodyAdditions[0].replacementText, "-");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -30,7 +30,14 @@ import {
   type QueueItemRow,
   type QueueItemState,
 } from "./ledger.js";
-import { evaluateSonarPromotionGate, readSonarConfigFromEnv } from "./sonar.js";
+import { evaluateSonarPromotionGate, readSonarConfigFromEnv, validAnalysisId } from "./sonar.js";
+import {
+  WITNESS_TRANSFORM_IDS,
+  evaluateWitnessCandidate,
+  type WitnessObligation,
+  type WitnessScenarioJson,
+  type WitnessTransformId,
+} from "./obligations.js";
 import {
   createOverlayTypeChecker,
   discoverMutationSites,
@@ -43,6 +50,7 @@ import {
   loadProjectCompilerOptions,
 } from "./mutator-runner.js";
 import {
+  computePatchDiffHash,
   listDefaultBaselineTests,
   verifyCandidate,
   type CandidateChange,
@@ -481,7 +489,7 @@ export async function invokeTirionIsolated(opts: TirionInvocationOptions): Promi
     }
 
     const diffText = diffRes.stdout ?? "";
-    const diffHash = canonicalHash(changes);
+    const diffHash = computePatchDiffHash(changes);
     const hasChanges = changes.length > 0;
     const ok = execOutcome.exitCode === 0 && hasChanges;
 
@@ -513,6 +521,404 @@ export async function invokeTirionIsolated(opts: TirionInvocationOptions): Promi
     if (fs.existsSync(wtDir)) {
       fs.rmSync(wtDir, { recursive: true, force: true });
     }
+  }
+}
+
+export interface TriageCandidate {
+  readonly targetId: string;
+  readonly kind: "mutation" | "witness";
+  readonly allowedProperties: readonly string[];
+  readonly summary: string;
+  readonly missingEvidence: string;
+  readonly site?: MutationSite;
+  readonly obligation?: WitnessObligation;
+}
+
+export interface TirionDispatchInput {
+  readonly batchId: string;
+  readonly targetId: string;
+  readonly propertyId: string;
+  readonly kind: "mutation" | "witness";
+  readonly targetFile: string;
+  readonly stubContent: string;
+  readonly prompt: string;
+  readonly inputHash: string;
+}
+
+export interface OmegaTriageDecision {
+  readonly batchId: string;
+  readonly ok: boolean;
+  readonly status: "SELECTED" | "HOLD";
+  readonly toolCalled: boolean;
+  readonly selectedTargetId: string | null;
+  readonly selectedPropertyId: string | null;
+  readonly remainingTargetIds: readonly string[];
+  readonly dispatchInput: TirionDispatchInput | null;
+  readonly tirionInputHash: string | null;
+  readonly elapsedMs: number;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly dialedUrls: readonly string[];
+  readonly externalEndpoints: readonly string[];
+  readonly error: string | null;
+}
+
+export function buildTirionWitnessPromptAndStub(
+  obligation: WitnessObligation,
+  propertyId: WitnessTransformId,
+  targetFile: string
+): {
+  readonly stubContent: string;
+  readonly prompt: string;
+} {
+  const stubContent = `${JSON.stringify(
+    {
+      warehouses: [{ id: "WH-A", initialStock: 1, cutoffMinuteUtc: 600 }],
+      holidays: [],
+      events: [{ eventId: "e1", kind: "ALLOCATE", orderId: "O1", quantity: 1, eventMinuteUtc: 599 }],
+      transformId: propertyId,
+    },
+    null,
+    2
+  )}\n`;
+  const stubHash = createHash("sha256").update(stubContent, "utf8").digest("hex");
+  const prompt = [
+    `Edit ${targetFile} (expected_sha256 "${stubHash}") using apply_patch search_replace ONLY (no code execution).`,
+    `Write ONE valid JSON object with ONLY keys {"warehouses", "holidays", "events", "transformId"} (NO expected output field).`,
+    `Bounds: 1-2 warehouses (initialStock 1-2), <=2 holidays, 1-4 events (quantity 1-2), boundaries at -1/exact/+1, transformId MUST be "${propertyId}".`,
+    `Target untested transition: ${obligation.pair} (boundary=${obligation.boundary}, stockBucket=${obligation.stockBucket}, fields=${obligation.observedFields.join(",")}).`,
+    `Missing evidence: ${obligation.missingEvidence}`,
+  ].join("\n");
+  return { stubContent, prompt };
+}
+
+export function buildTirionDispatchInputForCandidate(
+  repoDir: string,
+  batchId: string,
+  candidate: TriageCandidate,
+  propertyId: string
+): TirionDispatchInput {
+  if (candidate.kind === "witness" && candidate.obligation) {
+    const tfId = (WITNESS_TRANSFORM_IDS as readonly string[]).includes(propertyId)
+      ? (propertyId as WitnessTransformId)
+      : candidate.obligation.invariant;
+    const targetFile = `witness-tmp/witness-${candidate.targetId.slice(0, 12)}-${tfId}.json`;
+    const built = buildTirionWitnessPromptAndStub(candidate.obligation, tfId, targetFile);
+    const inputHash = canonicalHash({
+      batchId,
+      targetId: candidate.targetId,
+      propertyId: tfId,
+      kind: "witness",
+      targetFile,
+      prompt: built.prompt,
+      stubHash: canonicalHash(built.stubContent),
+    });
+    return {
+      batchId,
+      targetId: candidate.targetId,
+      propertyId: tfId,
+      kind: "witness",
+      targetFile,
+      stubContent: built.stubContent,
+      prompt: built.prompt,
+      inputHash,
+    };
+  }
+
+  const site = candidate.site;
+  const safeId = candidate.targetId.slice(0, 10);
+  const targetFile = `test/crucible-gen-${safeId}.test.ts`;
+  const built = site
+    ? buildTirionShiftPromptAndStub(repoDir, site, targetFile, propertyId)
+    : {
+        stubContent: `// stub for ${candidate.targetId} (${propertyId})\n`,
+        prompt: `Write a <=60-line boundary test for ${candidate.targetId} checking ${propertyId}.`,
+      };
+  const inputHash = canonicalHash({
+    batchId,
+    targetId: candidate.targetId,
+    propertyId,
+    kind: "mutation",
+    targetFile,
+    prompt: built.prompt,
+    stubHash: canonicalHash(built.stubContent),
+  });
+  return {
+    batchId,
+    targetId: candidate.targetId,
+    propertyId,
+    kind: "mutation",
+    targetFile,
+    stubContent: built.stubContent,
+    prompt: built.prompt,
+    inputHash,
+  };
+}
+
+/**
+ * Pure allowlist validator and Tirion input binder for Omega submit_triage(batchId, targetId, propertyId).
+ * Out-of-allowlist output MUST return HOLD (never coerce or fall back to an arbitrary candidate).
+ */
+export function validateAndBindTriageSelection(params: {
+  readonly batchId: string;
+  readonly candidates: readonly TriageCandidate[];
+  readonly selection: { readonly batchId: unknown; readonly targetId: unknown; readonly propertyId: unknown };
+  readonly repoDir: string;
+}): {
+  readonly ok: boolean;
+  readonly status: "SELECTED" | "HOLD";
+  readonly selectedTargetId: string | null;
+  readonly selectedPropertyId: string | null;
+  readonly remainingTargetIds: readonly string[];
+  readonly dispatchInput: TirionDispatchInput | null;
+  readonly tirionInputHash: string | null;
+  readonly error: string | null;
+} {
+  const allIds = params.candidates.map((c) => c.targetId);
+  const selBatchId = typeof params.selection.batchId === "string" ? params.selection.batchId.trim() : "";
+  const selTargetId = typeof params.selection.targetId === "string" ? params.selection.targetId.trim() : "";
+  const selPropId = typeof params.selection.propertyId === "string" ? params.selection.propertyId.trim() : "";
+
+  if (selBatchId !== params.batchId) {
+    return {
+      ok: false,
+      status: "HOLD",
+      selectedTargetId: null,
+      selectedPropertyId: null,
+      remainingTargetIds: allIds,
+      dispatchInput: null,
+      tirionInputHash: null,
+      error: `submit_triage batchId mismatch (got "${selBatchId}", expected "${params.batchId}"); holding out-of-allowlist output.`,
+    };
+  }
+
+  const matched = params.candidates.find((c) => c.targetId === selTargetId);
+  if (!matched) {
+    return {
+      ok: false,
+      status: "HOLD",
+      selectedTargetId: null,
+      selectedPropertyId: null,
+      remainingTargetIds: allIds,
+      dispatchInput: null,
+      tirionInputHash: null,
+      error: `submit_triage targetId "${selTargetId}" is not in batch allowlist; holding.`,
+    };
+  }
+
+  if (!matched.allowedProperties.includes(selPropId)) {
+    return {
+      ok: false,
+      status: "HOLD",
+      selectedTargetId: null,
+      selectedPropertyId: null,
+      remainingTargetIds: allIds,
+      dispatchInput: null,
+      tirionInputHash: null,
+      error: `submit_triage propertyId "${selPropId}" is not in allowlist [${matched.allowedProperties.join(", ")}] for target "${selTargetId}"; holding.`,
+    };
+  }
+
+  const dispatchInput = buildTirionDispatchInputForCandidate(params.repoDir, params.batchId, matched, selPropId);
+  return {
+    ok: true,
+    status: "SELECTED",
+    selectedTargetId: matched.targetId,
+    selectedPropertyId: selPropId,
+    remainingTargetIds: allIds.filter((id) => id !== matched.targetId),
+    dispatchInput,
+    tirionInputHash: dispatchInput.inputHash,
+    error: null,
+  };
+}
+
+/**
+ * Real Omega Planner dispatch: sends up to 5 unresolved candidates + missing evidence,
+ * requires strict allowlist-only submit_triage(batchId, targetId, propertyId), and binds
+ * the actual Tirion input + inputHash from the chosen (targetId, propertyId).
+ */
+export async function dispatchOmegaTriage(params: {
+  readonly batchId: string;
+  readonly candidates: readonly TriageCandidate[];
+  readonly repoDir: string;
+  readonly baseUrl?: string;
+  readonly model?: string;
+  readonly fetchImpl?: typeof fetch;
+}): Promise<OmegaTriageDecision> {
+  const t0 = performance.now();
+  const capped = params.candidates.slice(0, 5);
+  const baseUrl =
+    params.baseUrl ??
+    process.env.CRUCIBLE_OLLAMA_URL ??
+    process.env.OMEGA_LOCAL_BASE_URL ??
+    "http://127.0.0.1:11434/v1";
+  const model = params.model ?? process.env.OMEGA_LOCAL_MODEL ?? "ns-coder";
+  const dialedUrls: string[] = [];
+  const externalEndpoints: string[] = [];
+
+  if (capped.length === 0) {
+    return {
+      batchId: params.batchId,
+      ok: false,
+      status: "HOLD",
+      toolCalled: false,
+      selectedTargetId: null,
+      selectedPropertyId: null,
+      remainingTargetIds: [],
+      dispatchInput: null,
+      tirionInputHash: null,
+      elapsedMs: Math.round(performance.now() - t0),
+      inputTokens: 0,
+      outputTokens: 0,
+      dialedUrls,
+      externalEndpoints,
+      error: "No triage candidates supplied.",
+    };
+  }
+
+  const provider = new ChatCompletionsCompatibleProvider({
+    id: "local-ollama-v1",
+    model,
+    baseUrl,
+    apiKey: "local-only",
+    fetch: params.fetchImpl ?? createLoopbackOnlyFetch(dialedUrls, externalEndpoints),
+    timeoutMs: 180_000,
+    defaultMaxOutputTokens: 384,
+  });
+
+  let boundResult: ReturnType<typeof validateAndBindTriageSelection> | null = null;
+  const submitTool = tool({
+    name: "submit_triage",
+    description:
+      "Select ONE candidate targetId and ONE allowed propertyId from the batch allowlist to dispatch to Tirion.",
+    inputSchema: {
+      type: "object",
+      required: ["batchId", "targetId", "propertyId"],
+      additionalProperties: false,
+      properties: {
+        batchId: { type: "string" },
+        targetId: { type: "string" },
+        propertyId: { type: "string" },
+      },
+    },
+    execute: (input: JsonObject): JsonObject => {
+      boundResult = validateAndBindTriageSelection({
+        batchId: params.batchId,
+        candidates: capped,
+        selection: {
+          batchId: input.batchId,
+          targetId: input.targetId,
+          propertyId: input.propertyId,
+        },
+        repoDir: params.repoDir,
+      });
+      if (!boundResult.ok) {
+        return {
+          accepted: false,
+          disposition: "HOLD",
+          reason: boundResult.error ?? "Out-of-allowlist triage output.",
+        };
+      }
+      return {
+        accepted: true,
+        disposition: "SELECTED",
+        batchId: params.batchId,
+        targetId: boundResult.selectedTargetId ?? "",
+        propertyId: boundResult.selectedPropertyId ?? "",
+        tirionInputHash: boundResult.tirionInputHash ?? "",
+        remainingCount: boundResult.remainingTargetIds.length,
+      };
+    },
+  });
+
+  const plannerAgent = agent({
+    id: "crucible-planner",
+    name: "Crucible Planner",
+    model: "local-ollama-v1",
+    instructions:
+      "You are the NightShift Crucible Omega Planner. Inspect the candidate allowlist and missing evidence, pick the highest-value single candidate, and call submit_triage(batchId, targetId, propertyId) using ONLY values present in the allowlist.",
+    tools: [submitTool],
+    toolUseBehavior: "stop_on_first_tool",
+  });
+
+  const app = createOmega({
+    providers: [provider],
+    agents: [plannerAgent],
+    defaultAgent: "crucible-planner",
+    maxTurns: 3,
+  });
+
+  const candidateLines = capped
+    .map(
+      (c, i) =>
+        `${i + 1}. targetId="${c.targetId}" kind=${c.kind} allowedProperties=[${c.allowedProperties.join(", ")}] summary="${c.summary}" missing="${c.missingEvidence}"`
+    )
+    .join("\n");
+
+  try {
+    const out = await app.run(
+      `Batch "${params.batchId}" unresolved candidates (pick one valid targetId and one of its allowedProperties via submit_triage):\n${candidateLines}`
+    );
+    const anyToolRes = out.toolResults.find((tr) => tr.name === "submit_triage");
+    const elapsedMs = Math.round(performance.now() - t0);
+
+    if (!anyToolRes || boundResult === null) {
+      return {
+        batchId: params.batchId,
+        ok: false,
+        status: "HOLD",
+        toolCalled: Boolean(anyToolRes),
+        selectedTargetId: null,
+        selectedPropertyId: null,
+        remainingTargetIds: capped.map((c) => c.targetId),
+        dispatchInput: null,
+        tirionInputHash: null,
+        elapsedMs,
+        inputTokens: out.usage?.inputTokens ?? 0,
+        outputTokens: out.usage?.outputTokens ?? 0,
+        dialedUrls: Array.from(new Set(dialedUrls)),
+        externalEndpoints,
+        error: "Planner did not call submit_triage with a valid allowlist selection; holding.",
+      };
+    }
+
+    const res: ReturnType<typeof validateAndBindTriageSelection> = boundResult;
+    const ok = res.ok && externalEndpoints.length === 0;
+    return {
+      batchId: params.batchId,
+      ok,
+      status: ok ? "SELECTED" : "HOLD",
+      toolCalled: true,
+      selectedTargetId: ok ? res.selectedTargetId : null,
+      selectedPropertyId: ok ? res.selectedPropertyId : null,
+      remainingTargetIds: res.remainingTargetIds,
+      dispatchInput: ok ? res.dispatchInput : null,
+      tirionInputHash: ok ? res.tirionInputHash : null,
+      elapsedMs,
+      inputTokens: out.usage?.inputTokens ?? 0,
+      outputTokens: out.usage?.outputTokens ?? 0,
+      dialedUrls: Array.from(new Set(dialedUrls)),
+      externalEndpoints,
+      error: ok ? null : res.error ?? "Non-loopback endpoint detected.",
+    };
+  } catch (err) {
+    return {
+      batchId: params.batchId,
+      ok: false,
+      status: "HOLD",
+      toolCalled: false,
+      selectedTargetId: null,
+      selectedPropertyId: null,
+      remainingTargetIds: capped.map((c) => c.targetId),
+      dispatchInput: null,
+      tirionInputHash: null,
+      elapsedMs: Math.round(performance.now() - t0),
+      inputTokens: 0,
+      outputTokens: 0,
+      dialedUrls: Array.from(new Set(dialedUrls)),
+      externalEndpoints,
+      error: (err as Error).message,
+    };
   }
 }
 
@@ -1004,8 +1410,12 @@ export interface CrewExecutionContext {
   readonly useOllama?: boolean;
   readonly useTirion?: boolean;
   readonly priorKilledSiteIds?: readonly string[];
+  readonly survivedMutationSites?: readonly MutationSite[];
   readonly maxTirionPatches?: number;
+  readonly seenWitnessInputHashes?: Set<string>;
   readonly onConfirmedKilledSite?: (siteId: string) => void;
+  readonly onConfirmedSurvivedSite?: (site: MutationSite) => void;
+  readonly onCrossKilledSites?: (siteIds: readonly string[]) => void;
   readonly getTirionPatchAttempts?: () => number;
   readonly incrementTirionPatchAttempts?: () => void;
 }
@@ -1013,9 +1423,13 @@ export interface CrewExecutionContext {
 export interface ItemWorkflowPayload {
   readonly itemId: string;
   readonly itemIdx: number;
-  readonly kind: "mutation" | "oracle_slice";
+  readonly kind: "mutation" | "witness" | "oracle_slice";
   readonly site?: MutationSite;
+  readonly obligation?: WitnessObligation;
+  readonly batchId?: string;
+  readonly triageCandidates?: readonly TriageCandidate[];
   readonly candidateMode?: "legit_kill" | "adversarial_reject" | "tirion_live";
+  readonly witnessMode?: "deterministic_seed" | "tirion_live";
   readonly priorKilledSiteIds?: readonly string[];
   readonly oracleSlice?: OracleSliceSpec;
 }
@@ -1057,7 +1471,24 @@ function writeReceiptAtomic(receiptPath: string, data: Record<string, unknown>):
   } finally {
     fs.closeSync(fd);
   }
-  fs.renameSync(tmp, receiptPath);
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    try {
+      fs.renameSync(tmp, receiptPath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES") break;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25 * (attempt + 1));
+    }
+  }
+  try {
+    if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+  } catch {
+    // ignore cleanup error
+  }
+  throw lastErr;
 }
 
 function toPortableRelPosix(repoDir: string, targetPath: string, fallbackRel: string): string {
@@ -1201,7 +1632,12 @@ export function commitCandidateToLocalBranch(params: {
   }
 }
 
-function buildTirionShiftPromptAndStub(repoDir: string, site: MutationSite, targetFile: string): {
+function buildTirionShiftPromptAndStub(
+  repoDir: string,
+  site: MutationSite,
+  targetFile: string,
+  propertyId = "kill_boundary_assertion"
+): {
   readonly stubContent: string;
   readonly prompt: string;
 } {
@@ -1220,25 +1656,36 @@ function buildTirionShiftPromptAndStub(repoDir: string, site: MutationSite, targ
     'import assert from "node:assert/strict";',
     `import * as targetModule from "${relImport}";`,
     "",
-    `// TODO: replace with focused boundary test killing ${site.kind} at ${site.relPath}:${site.line}`,
+    `// TODO: replace with focused boundary test (${propertyId}) killing ${site.kind} at ${site.relPath}:${site.line}`,
     "",
   ].join("\n");
   const stubHash = createHash("sha256").update(stubContent, "utf8").digest("hex");
+  const propertyGuidance = propertyId.endsWith("_invariant_kill")
+    ? `Property focus: ${propertyId}. Write an invariant-checking node:test (<=60 lines) using assert from node:assert/strict that checks a relational or multi-point domain invariant across multiple sample inputs (e.g., a loop over distinct inputs or >=2 test cases) against targetModule (${site.relPath}) that passes on the clean base and fails with AssertionError if line ${site.line} mutates ${JSON.stringify(site.originalText)} -> ${JSON.stringify(site.replacementText)} (${site.kind}).`
+    : `Property focus: ${propertyId}. Replace the TODO comment with a concise isolated node:test test (<=60 lines) using assert from node:assert/strict against targetModule (${site.relPath}) that passes on the clean base and fails with AssertionError if line ${site.line} mutates ${JSON.stringify(site.originalText)} -> ${JSON.stringify(site.replacementText)} (${site.kind}).`;
   const prompt = [
     `Edit ${targetFile} (expected_sha256 "${stubHash}") using apply_patch search_replace.`,
-    `Replace the TODO comment with a concise node:test test (<=40 lines) using assert from node:assert/strict against targetModule (${site.relPath}) that passes on the clean base and fails with AssertionError if line ${site.line} mutates ${JSON.stringify(site.originalText)} -> ${JSON.stringify(site.replacementText)} (${site.kind}).`,
+    propertyGuidance,
     `Relevant source context (${site.relPath}:${startLine}-${endLine}):\n${snippet}`,
   ].join("\n");
   return { stubContent, prompt };
 }
 
-function buildDeterministicJudgePatch(site: MutationSite, mode: "legit_kill" | "adversarial_reject"): {
+function buildDeterministicJudgePatch(
+  site: MutationSite,
+  mode: "legit_kill" | "adversarial_reject",
+  propertyId?: string
+): {
   readonly plan: VerificationPlan;
   readonly changes: readonly CandidateChange[];
   readonly relPath: string;
 } {
   const safeId = site.siteId.slice(0, 10);
   const relPath = `test/crucible-gen-${safeId}.test.ts`;
+  const effectivePropertyId =
+    typeof propertyId === "string" && propertyId.trim().length > 0
+      ? propertyId.trim()
+      : `${site.kind}_boundary_kill`;
 
   if (mode === "adversarial_reject") {
     // Deliberately weak/banned patch (empty catch + .skip) so the real 4-gate Verifier rejects it cleanly!
@@ -1262,8 +1709,47 @@ function buildDeterministicJudgePatch(site: MutationSite, mode: "legit_kill" | "
         allowedPaths: [relPath],
         maxDiffLines: 60,
         mutationSite: site,
+        selectedPropertyId: effectivePropertyId,
       },
       changes: [{ type: "add", relPath, content: badContent }],
+    };
+  }
+
+  if (effectivePropertyId.endsWith("_invariant_kill")) {
+    // Multi-point relational invariant test verifying minutesUntilCutoff + eventMinuteUtc === effectiveCutoffMinuteUtc
+    // and strict monotonic decrease across multiple timestamps on the NO_USABLE_STOCK branch.
+    const invariantContent = [
+      'import { test } from "node:test";',
+      'import assert from "node:assert/strict";',
+      'import { initializeWarehouseState } from "../src/domain/engine.js";',
+      'import { evaluateWarehouseSchedule } from "../src/domain/schedule.js";',
+      `test("judge invariant kill proof (${effectivePropertyId}) for ${safeId}", () => {`,
+      '  const wh = initializeWarehouseState({ id: "WH-S", initialStock: 5, cutoffMinuteUtc: 900, safetyStock: 2 });',
+      "  wh.available = 2;",
+      "  const sampleMinutes = [100, 450, 899];",
+      "  let prevRemaining = Number.POSITIVE_INFINITY;",
+      "  for (const minuteUtc of sampleMinutes) {",
+      "    const evalRes = evaluateWarehouseSchedule(wh, minuteUtc, [], null);",
+      '    assert.equal(evalRes.status, "NO_USABLE_STOCK");',
+      "    assert.equal(evalRes.minutesUntilCutoff + minuteUtc, evalRes.effectiveCutoffMinuteUtc);",
+      "    assert.ok(evalRes.minutesUntilCutoff < prevRemaining);",
+      "    prevRemaining = evalRes.minutesUntilCutoff;",
+      "  }",
+      "});",
+      "",
+    ].join("\n");
+    return {
+      relPath,
+      plan: {
+        baseSha: "HEAD",
+        targetId: site.siteId,
+        purpose: "test_strengthening",
+        allowedPaths: [relPath],
+        maxDiffLines: 60,
+        mutationSite: site,
+        selectedPropertyId: effectivePropertyId,
+      },
+      changes: [{ type: "add", relPath, content: invariantContent }],
     };
   }
 
@@ -1291,6 +1777,7 @@ function buildDeterministicJudgePatch(site: MutationSite, mode: "legit_kill" | "
       allowedPaths: [relPath],
       maxDiffLines: 60,
       mutationSite: site,
+      selectedPropertyId: effectivePropertyId,
     },
     changes: [{ type: "add", relPath, content }],
   };
@@ -1317,6 +1804,42 @@ export function buildStaticCrucibleWorkflowDefinition() {
     ],
   });
   return { workflow: wf.workflow, workflowHash: workflowGraphFingerprint(wf.workflow) ?? canonicalHash(wf.workflow) };
+}
+
+function resolveSelectedMutationSite(
+  payload: ItemWorkflowPayload,
+  inp: Record<string, unknown>
+): MutationSite {
+  const chosenId =
+    typeof inp.selectedTargetId === "string" && inp.selectedTargetId.trim().length > 0
+      ? inp.selectedTargetId.trim()
+      : typeof inp.targetId === "string" && inp.targetId.trim().length > 0
+        ? inp.targetId.trim()
+        : null;
+  if (chosenId && payload.triageCandidates) {
+    const matched = payload.triageCandidates.find((c) => c.kind === "mutation" && c.targetId === chosenId && c.site);
+    if (matched?.site) return matched.site;
+  }
+  return payload.site!;
+}
+
+function resolveSelectedWitnessObligation(
+  payload: ItemWorkflowPayload,
+  inp: Record<string, unknown>
+): WitnessObligation {
+  const chosenId =
+    typeof inp.selectedTargetId === "string" && inp.selectedTargetId.trim().length > 0
+      ? inp.selectedTargetId.trim()
+      : typeof inp.targetId === "string" && inp.targetId.trim().length > 0
+        ? inp.targetId.trim()
+        : null;
+  if (chosenId && payload.triageCandidates) {
+    const matched = payload.triageCandidates.find(
+      (c) => c.kind === "witness" && c.targetId === chosenId && c.obligation
+    );
+    if (matched?.obligation) return matched.obligation;
+  }
+  return payload.obligation!;
 }
 
 export async function executeItemThroughOmegaCrew(
@@ -1454,13 +1977,37 @@ export async function executeItemThroughOmegaCrew(
                   elapsedMs: diskReceipt.elapsedMs,
                   monoElapsedS: monoElapsedS(),
                 });
-                if (
-                  step === "scout" &&
-                  diskReceipt.output.scoutStatus === "killed" &&
-                  typeof diskReceipt.output.siteId === "string" &&
-                  ctx.onConfirmedKilledSite
-                ) {
-                  ctx.onConfirmedKilledSite(diskReceipt.output.siteId);
+                if (step === "scout") {
+                  if (Array.isArray(diskReceipt.output.scoutKilledSiteIds) && ctx.onConfirmedKilledSite) {
+                    for (const id of diskReceipt.output.scoutKilledSiteIds) {
+                      if (typeof id === "string") ctx.onConfirmedKilledSite(id);
+                    }
+                  } else if (
+                    diskReceipt.output.scoutStatus === "killed" &&
+                    typeof diskReceipt.output.siteId === "string" &&
+                    ctx.onConfirmedKilledSite
+                  ) {
+                    ctx.onConfirmedKilledSite(diskReceipt.output.siteId);
+                  }
+                  if (ctx.onConfirmedSurvivedSite) {
+                    const candidateSiteMap = new Map<string, MutationSite>();
+                    if (payload.site) candidateSiteMap.set(payload.site.siteId, payload.site);
+                    for (const c of payload.triageCandidates ?? []) {
+                      if (c.kind === "mutation" && c.site) candidateSiteMap.set(c.site.siteId, c.site);
+                    }
+                    if (Array.isArray(diskReceipt.output.scoutSurvivedSiteIds)) {
+                      for (const id of diskReceipt.output.scoutSurvivedSiteIds) {
+                        const s = typeof id === "string" ? candidateSiteMap.get(id) : undefined;
+                        if (s) ctx.onConfirmedSurvivedSite(s);
+                      }
+                    } else if (
+                      diskReceipt.output.scoutStatus === "survived" &&
+                      typeof diskReceipt.output.siteId === "string"
+                    ) {
+                      const s = candidateSiteMap.get(diskReceipt.output.siteId);
+                      if (s) ctx.onConfirmedSurvivedSite(s);
+                    }
+                  }
                 }
                 const termStatus: "DONE" | "REJECTED" | "QUARANTINED" =
                   diskReceipt.output.halted === true
@@ -1616,9 +2163,47 @@ export async function executeItemThroughOmegaCrew(
       };
     }
 
-    const site = payload.site!;
+    if (payload.kind === "witness" && payload.obligation) {
+      const ob = payload.obligation;
+      return {
+        output: {
+          ...inp,
+          kind: "witness",
+          stageExecuted: true,
+          stageStatus: "EXECUTED",
+          isCodePatch: false,
+          witnessKey: ob.key,
+          pair: ob.pair,
+          boundary: ob.boundary,
+          stockBucket: ob.stockBucket,
+          invariant: ob.invariant,
+          observedFields: ob.observedFields,
+          label: ob.label,
+        },
+      };
+    }
+
+    const primarySite = payload.site!;
+    const sliceSites: MutationSite[] = [];
+    const seenSliceIds = new Set<string>();
+    const addSliceSite = (s: MutationSite): void => {
+      if (!seenSliceIds.has(s.siteId)) {
+        seenSliceIds.add(s.siteId);
+        sliceSites.push(s);
+      }
+    };
+    addSliceSite(primarySite);
+    if (ctx.mode === "shift" && payload.triageCandidates) {
+      for (const c of payload.triageCandidates) {
+        if (c.kind === "mutation" && c.site) {
+          addSliceSite(c.site);
+        }
+      }
+    }
+
     const compilerOptions = loadProjectCompilerOptions(ctx.repoDir);
-    const baseProgram = ts.createProgram([site.filePath], compilerOptions);
+    const uniqueFilePaths = Array.from(new Set(sliceSites.map((s) => s.filePath)));
+    const baseProgram = ts.createProgram(uniqueFilePaths, compilerOptions);
     const checkOverlay = createOverlayTypeChecker(baseProgram, compilerOptions);
 
     fs.mkdirSync(ctx.tmpParentDir, { recursive: true });
@@ -1631,22 +2216,47 @@ export async function executeItemThroughOmegaCrew(
         path.join(tmpWork, "dist", rel.replace(/\.ts$/, ".js"))
       );
 
-      const evalRes = evaluateSingleSiteInTemp(site, checkOverlay, compilerOptions, tmpWork, baselineTests, 15_000);
-      if (evalRes.status === "killed" && ctx.onConfirmedKilledSite) {
-        ctx.onConfirmedKilledSite(site.siteId);
+      const scoutKilledSiteIds: string[] = [];
+      const scoutSurvivedSiteIds: string[] = [];
+      let totalElapsedMs = 0;
+      let primaryEvalStatus = "survived";
+
+      for (const s of sliceSites) {
+        const evalRes = evaluateSingleSiteInTemp(s, checkOverlay, compilerOptions, tmpWork, baselineTests, 15_000);
+        totalElapsedMs += evalRes.elapsedMs;
+        if (s.siteId === primarySite.siteId) {
+          primaryEvalStatus = evalRes.status;
+        }
+        if (evalRes.status === "killed") {
+          scoutKilledSiteIds.push(s.siteId);
+          ctx.onConfirmedKilledSite?.(s.siteId);
+        } else if (evalRes.status === "survived") {
+          scoutSurvivedSiteIds.push(s.siteId);
+          ctx.onConfirmedSurvivedSite?.(s);
+        }
       }
+
+      const effectiveScoutStatus =
+        ctx.mode === "shift" && sliceSites.length > 1
+          ? scoutSurvivedSiteIds.length > 0
+            ? "survived"
+            : primaryEvalStatus
+          : primaryEvalStatus;
+
       return {
         output: {
           ...inp,
           kind: "mutation",
           stageExecuted: true,
           stageStatus: "EXECUTED",
-          siteId: site.siteId,
-          mutationKind: site.kind,
-          relPath: site.relPath,
-          line: site.line,
-          scoutStatus: evalRes.status,
-          scoutElapsedMs: evalRes.elapsedMs,
+          siteId: primarySite.siteId,
+          mutationKind: primarySite.kind,
+          relPath: primarySite.relPath,
+          line: primarySite.line,
+          scoutStatus: effectiveScoutStatus,
+          scoutKilledSiteIds,
+          scoutSurvivedSiteIds,
+          scoutElapsedMs: totalElapsedMs,
           baselineTestCount: baselineTests.length,
         },
       };
@@ -1672,49 +2282,253 @@ export async function executeItemThroughOmegaCrew(
       };
     }
 
-    const site = payload.site!;
-    const relPath = `test/crucible-gen-${site.siteId.slice(0, 10)}.test.ts`;
-    const scoutStatus = String(inp.scoutStatus ?? "survived");
-    let triageRationale = "deterministic_local_plan";
-    let omegaTriaged = false;
-    let omegaTriageOk = false;
-    if (ctx.useOllama) {
-      const triage = await classifyMutationBatchWithOmega(itemRow.idx, [
-        {
-          siteId: site.siteId,
-          kind: site.kind,
-          relPath: site.relPath,
-          line: site.line,
-          status: scoutStatus,
-          originalText: site.originalText,
-          replacementText: site.replacementText,
-        },
-      ]);
-      omegaTriaged = true;
-      omegaTriageOk = triage.ok;
-      if (triage.ok && triage.items.length > 0) {
-        triageRationale = triage.items[0].rationale;
-      }
-    }
+    if (payload.kind === "witness" && payload.obligation) {
+      const ob = payload.obligation;
+      const batchId = payload.batchId ?? `witness-batch-${itemRow.idx}`;
+      const defaultCandidate: TriageCandidate = {
+        targetId: ob.key,
+        kind: "witness",
+        allowedProperties: [ob.invariant],
+        summary: `${ob.pair} (${ob.boundary}/${ob.stockBucket})`,
+        missingEvidence: ob.missingEvidence,
+        obligation: ob,
+      };
+      const rawCandidates =
+        payload.triageCandidates && payload.triageCandidates.length > 0
+          ? payload.triageCandidates
+          : [defaultCandidate];
+      const rehydrated = ctx.ledger.rehydrateRunProgress(ctx.runId, { excludeItemId: itemRow.itemId });
+      const attemptedSet = new Set(rehydrated.attemptedWitnessKeys);
+      const candidates = rawCandidates.filter((c) => !attemptedSet.has(c.targetId));
 
-    // In autonomous shift mode, only genuinely survived sites are sent to Tirion for test strengthening.
-    if (ctx.mode === "shift" && scoutStatus !== "survived") {
+      if (candidates.length === 0) {
+        return {
+          output: {
+            ...inp,
+            stageExecuted: false,
+            stageStatus: "SKIPPED",
+            isCodePatch: false,
+            plannedAction: "witness_key_cap_reached",
+            batchId,
+            targetId: ob.key,
+            selectedTargetId: ob.key,
+            witnessKey: ob.key,
+            remainingTargetIds: [],
+          },
+        };
+      }
+
+      const initialCandidate = candidates[0];
+      const initialProp = initialCandidate.allowedProperties[0] ?? initialCandidate.obligation?.invariant ?? ob.invariant;
+      let omegaTriaged = false;
+      let omegaTriageOk = false;
+      let triageStatus: "SELECTED" | "HOLD" = "SELECTED";
+      let selectedTargetId = initialCandidate.targetId;
+      let selectedPropertyId: string = initialProp;
+      let remainingTargetIds: readonly string[] = candidates
+        .map((c) => c.targetId)
+        .filter((id) => id !== selectedTargetId);
+      let dispatchInput = buildTirionDispatchInputForCandidate(ctx.repoDir, batchId, initialCandidate, initialProp);
+      let triageError: string | null = null;
+
+      if (ctx.useOllama) {
+        const triage = await dispatchOmegaTriage({
+          batchId,
+          candidates,
+          repoDir: ctx.repoDir,
+        });
+        omegaTriaged = true;
+        omegaTriageOk = triage.ok;
+        triageStatus = triage.status;
+        if (!triage.ok || !triage.dispatchInput || !triage.selectedTargetId || !triage.selectedPropertyId) {
+          triageError = triage.error ?? "Omega submit_triage returned HOLD for witness batch.";
+          return {
+            output: {
+              ...inp,
+              stageExecuted: true,
+              stageStatus: "BLOCKED",
+              isCodePatch: false,
+              plannedAction: "witness_hold",
+              batchId,
+              targetId: initialCandidate.targetId,
+              remainingTargetIds: triage.remainingTargetIds,
+              omegaTriaged,
+              omegaTriageOk: false,
+              triageStatus: "HOLD",
+              halted: true,
+              haltStatus: "REJECTED",
+              haltReason: triageError,
+            },
+            terminalStatus: "REJECTED",
+            error: triageError,
+          };
+        }
+        selectedTargetId = triage.selectedTargetId;
+        selectedPropertyId = triage.selectedPropertyId;
+        remainingTargetIds = triage.remainingTargetIds;
+        dispatchInput = triage.dispatchInput;
+      }
+
+      const selectedOb = resolveSelectedWitnessObligation(payload, { selectedTargetId });
       return {
         output: {
           ...inp,
           stageExecuted: true,
           stageStatus: "EXECUTED",
           isCodePatch: false,
-          plannedAction: "already_killed_no_patch",
-          targetId: site.siteId,
-          allowedPaths: [],
-          maxDiffLines: 60,
-          triageRationale,
+          plannedAction: "witness_json",
+          batchId,
+          targetId: selectedOb.key,
+          selectedTargetId: selectedOb.key,
+          witnessKey: selectedOb.key,
+          pair: selectedOb.pair,
+          boundary: selectedOb.boundary,
+          stockBucket: selectedOb.stockBucket,
+          invariant: selectedOb.invariant,
+          observedFields: selectedOb.observedFields,
+          selectedPropertyId,
+          remainingTargetIds,
+          allowedPaths: [dispatchInput.targetFile],
+          tirionTargetFile: dispatchInput.targetFile,
+          tirionStubContent: dispatchInput.stubContent,
+          tirionPrompt: dispatchInput.prompt,
+          tirionInputHash: dispatchInput.inputHash,
+          triageRationale: omegaTriaged ? `omega_selected:${selectedOb.key}:${selectedPropertyId}` : `allowlist_selected:${selectedOb.key}:${selectedPropertyId}`,
           omegaTriaged,
           omegaTriageOk,
+          triageStatus,
         },
       };
     }
+
+    const site = payload.site!;
+    const scoutStatus = String(inp.scoutStatus ?? "survived");
+    const batchId = payload.batchId ?? `mut-batch-${itemRow.idx}`;
+    const defaultMutationProp = `${site.kind}_boundary_kill`;
+    const defaultMutCandidate: TriageCandidate = {
+      targetId: site.siteId,
+      kind: "mutation",
+      allowedProperties: [defaultMutationProp, `${site.kind}_invariant_kill`],
+      summary: `${site.kind} ${site.relPath}:${site.line} (${site.originalText} -> ${site.replacementText})`,
+      missingEvidence: `Survived baseline suite at ${site.relPath}:${site.line}`,
+      site,
+    };
+    const rawCandidates =
+      payload.triageCandidates && payload.triageCandidates.length > 0
+        ? payload.triageCandidates
+        : [defaultMutCandidate];
+    const rehydrated = ctx.ledger.rehydrateRunProgress(ctx.runId, { excludeItemId: itemRow.itemId });
+    const unavailableIds = new Set<string>([
+      ...rehydrated.attemptedSiteIds,
+      ...rehydrated.crossKilledSiteIds,
+      ...(ctx.mode === "shift" ? rehydrated.confirmedKilledSiteIds : []),
+    ]);
+    const scoutSurvivedSet = Array.isArray(inp.scoutSurvivedSiteIds)
+      ? new Set(inp.scoutSurvivedSiteIds.filter((x): x is string => typeof x === "string"))
+      : null;
+    const candidates = rawCandidates.filter((c) => {
+      if (unavailableIds.has(c.targetId)) return false;
+      if (ctx.mode === "shift" && scoutSurvivedSet !== null && !scoutSurvivedSet.has(c.targetId)) {
+        return false;
+      }
+      return true;
+    });
+
+    // In autonomous shift mode, only genuinely survived unattempted sites are sent to Tirion.
+    if (ctx.mode === "shift" && (scoutStatus !== "survived" || candidates.length === 0)) {
+      const survivedRaw =
+        scoutSurvivedSet !== null
+          ? rawCandidates.filter((c) => scoutSurvivedSet.has(c.targetId))
+          : scoutStatus === "survived"
+            ? rawCandidates
+            : [];
+      const blockedByCap = survivedRaw.some((c) => rehydrated.attemptedSiteIds.includes(c.targetId));
+      const blockedByCrossKill = !blockedByCap && survivedRaw.some((c) => rehydrated.crossKilledSiteIds.includes(c.targetId));
+      const skipPlannedAction = blockedByCap
+        ? "site_patch_cap_reached"
+        : blockedByCrossKill
+          ? "already_cross_killed"
+          : "already_killed_no_patch";
+      const skipRationale = blockedByCap
+        ? "site_patch_cap_reached"
+        : blockedByCrossKill
+          ? "already_cross_killed"
+          : "already_killed_by_baseline";
+      const representativeTargetId = survivedRaw[0]?.targetId ?? site.siteId;
+      return {
+        output: {
+          ...inp,
+          stageExecuted: true,
+          stageStatus: "EXECUTED",
+          isCodePatch: false,
+          plannedAction: skipPlannedAction,
+          batchId,
+          targetId: representativeTargetId,
+          selectedTargetId: representativeTargetId,
+          siteId: representativeTargetId,
+          remainingTargetIds: [],
+          allowedPaths: [],
+          maxDiffLines: 60,
+          triageRationale: skipRationale,
+          omegaTriaged: false,
+          omegaTriageOk: false,
+        },
+      };
+    }
+
+    const activeCandidates = candidates.length > 0 ? candidates : [defaultMutCandidate];
+    const initialCandidate = activeCandidates[0];
+    const initialProp = initialCandidate.allowedProperties[0] ?? defaultMutationProp;
+    let triageRationale = "deterministic_local_plan";
+    let omegaTriaged = false;
+    let omegaTriageOk = false;
+    let selectedTargetId = initialCandidate.targetId;
+    let selectedPropertyId = initialProp;
+    let remainingTargetIds: readonly string[] = activeCandidates
+      .map((c) => c.targetId)
+      .filter((id) => id !== selectedTargetId);
+    let dispatchInput = buildTirionDispatchInputForCandidate(ctx.repoDir, batchId, initialCandidate, initialProp);
+
+    if (ctx.useOllama && (ctx.mode !== "shift" || scoutStatus === "survived")) {
+      const triage = await dispatchOmegaTriage({
+        batchId,
+        candidates: activeCandidates,
+        repoDir: ctx.repoDir,
+      });
+      omegaTriaged = true;
+      omegaTriageOk = triage.ok;
+      if (!triage.ok || !triage.dispatchInput || !triage.selectedTargetId || !triage.selectedPropertyId) {
+        const reason = triage.error ?? "Omega submit_triage returned HOLD (out of allowlist).";
+        return {
+          output: {
+            ...inp,
+            stageExecuted: true,
+            stageStatus: "BLOCKED",
+            isCodePatch: false,
+            plannedAction: "triage_hold",
+            batchId,
+            targetId: initialCandidate.targetId,
+            remainingTargetIds: triage.remainingTargetIds,
+            omegaTriaged,
+            omegaTriageOk: false,
+            triageStatus: "HOLD",
+            halted: true,
+            haltStatus: "REJECTED",
+            haltReason: reason,
+          },
+          terminalStatus: "REJECTED",
+          error: reason,
+        };
+      }
+      selectedTargetId = triage.selectedTargetId;
+      selectedPropertyId = triage.selectedPropertyId;
+      remainingTargetIds = triage.remainingTargetIds;
+      dispatchInput = triage.dispatchInput;
+      triageRationale = `omega_selected:${selectedTargetId}:${selectedPropertyId}`;
+    }
+
+    const selectedSite = resolveSelectedMutationSite(payload, { selectedTargetId });
+    const relPath = `test/crucible-gen-${selectedSite.siteId.slice(0, 10)}.test.ts`;
 
     return {
       output: {
@@ -1723,8 +2537,20 @@ export async function executeItemThroughOmegaCrew(
         stageStatus: "EXECUTED",
         isCodePatch: true,
         plannedAction: "test_strengthening",
-        targetId: site.siteId,
-        allowedPaths: [relPath],
+        batchId,
+        targetId: selectedSite.siteId,
+        selectedTargetId: selectedSite.siteId,
+        siteId: selectedSite.siteId,
+        mutationKind: selectedSite.kind,
+        relPath: selectedSite.relPath,
+        line: selectedSite.line,
+        selectedPropertyId,
+        remainingTargetIds,
+        allowedPaths: [dispatchInput.targetFile || relPath],
+        tirionTargetFile: dispatchInput.targetFile || relPath,
+        tirionStubContent: dispatchInput.stubContent,
+        tirionPrompt: dispatchInput.prompt,
+        tirionInputHash: dispatchInput.inputHash,
         maxDiffLines: 60,
         triageRationale,
         omegaTriaged,
@@ -1751,7 +2577,11 @@ export async function executeItemThroughOmegaCrew(
       };
     }
 
-    if (inp.plannedAction === "already_killed_no_patch") {
+    if (
+      inp.plannedAction === "already_killed_no_patch" ||
+      inp.plannedAction === "site_patch_cap_reached" ||
+      inp.plannedAction === "already_cross_killed"
+    ) {
       return {
         output: {
           ...inp,
@@ -1766,9 +2596,206 @@ export async function executeItemThroughOmegaCrew(
       };
     }
 
-    const site = payload.site!;
+    if (payload.kind === "witness" && payload.obligation) {
+      const ob = resolveSelectedWitnessObligation(payload, inp);
+      const rehydrated = ctx.ledger.rehydrateRunProgress(ctx.runId, { excludeItemId: itemRow.itemId });
+      // Cap: at most 1 input per witness key
+      if (inp.plannedAction === "witness_key_cap_reached" || rehydrated.attemptedWitnessKeys.includes(ob.key)) {
+        return {
+          output: {
+            ...inp,
+            stageExecuted: false,
+            stageStatus: "SKIPPED",
+            patchSkipped: true,
+            isCodePatch: false,
+            tirionAttempt: false,
+            targetId: ob.key,
+            selectedTargetId: ob.key,
+            witnessKey: ob.key,
+            witnessSkippedReason: "witness_key_cap_reached",
+          },
+        };
+      }
+
+      const selectedProp = (WITNESS_TRANSFORM_IDS as readonly string[]).includes(String(inp.selectedPropertyId ?? ""))
+        ? (String(inp.selectedPropertyId) as WitnessTransformId)
+        : ob.invariant;
+
+      if (ctx.useTirion && payload.witnessMode === "tirion_live") {
+        fs.mkdirSync(stepArtifactDir, { recursive: true });
+        fs.writeFileSync(path.join(stepArtifactDir, "external.invoked"), new Date().toISOString(), "utf8");
+        const targetFile =
+          typeof inp.tirionTargetFile === "string" && inp.tirionTargetFile.length > 0
+            ? inp.tirionTargetFile
+            : `witness-tmp/witness-${ob.key.slice(0, 12)}.json`;
+        const built = buildTirionWitnessPromptAndStub(ob, selectedProp, targetFile);
+        const prompt = typeof inp.tirionPrompt === "string" ? inp.tirionPrompt : built.prompt;
+        const stubContent = typeof inp.tirionStubContent === "string" ? inp.tirionStubContent : built.stubContent;
+        const tRes = await invokeTirionIsolated({
+          repoDir: ctx.repoDir,
+          baseSha: ctx.baseSha,
+          tmpParentDir: ctx.tmpParentDir,
+          prompt,
+          preWriteFiles: [{ relPath: targetFile, content: stubContent }],
+          allowTools: ["apply_patch"],
+        });
+        if (!tRes.ok) {
+          const cleanErr = sanitizePathsInText(ctx.repoDir, tRes.error ?? `Tirion witness disposition: ${tRes.disposition}`);
+          return {
+            output: {
+              ...inp,
+              stageExecuted: true,
+              stageStatus: "BLOCKED",
+              isCodePatch: false,
+              tirionAttempt: true,
+              targetId: ob.key,
+              selectedTargetId: ob.key,
+              witnessKey: ob.key,
+              halted: true,
+              haltStatus: tRes.disposition === "QUARANTINED" ? "QUARANTINED" : "REJECTED",
+              haltReason: cleanErr,
+              tirionSessionId: tRes.sessionId,
+              tirionDisposition: tRes.disposition,
+            },
+            terminalStatus: tRes.disposition === "QUARANTINED" ? "QUARANTINED" : "REJECTED",
+            error: cleanErr,
+          };
+        }
+        const normalizedTargetFile = targetFile.replaceAll("\\", "/");
+        const extraChanges = tRes.changes.filter((c) => c.relPath.replaceAll("\\", "/") !== normalizedTargetFile);
+        const jsonChange =
+          tRes.changes.length === 1 && extraChanges.length === 0 ? tRes.changes[0] : undefined;
+        if (!jsonChange || typeof jsonChange.content !== "string") {
+          const reason =
+            tRes.changes.length !== 1 || extraChanges.length > 0
+              ? `Witness output must modify ONLY the single target file ${normalizedTargetFile} (got ${tRes.changes.length}: ${tRes.changes.map((c) => c.relPath.replaceAll("\\", "/")).join(", ") || "none"}).`
+              : `Tirion did not write allowed witness JSON file ${normalizedTargetFile}.`;
+          return {
+            output: {
+              ...inp,
+              stageExecuted: true,
+              stageStatus: "BLOCKED",
+              isCodePatch: false,
+              tirionAttempt: true,
+              targetId: ob.key,
+              selectedTargetId: ob.key,
+              witnessKey: ob.key,
+              halted: true,
+              haltStatus: "REJECTED",
+              haltReason: reason,
+            },
+            terminalStatus: "REJECTED",
+            error: reason,
+          };
+        }
+        let parsedCandidate: unknown;
+        try {
+          parsedCandidate = JSON.parse(jsonChange.content);
+        } catch (err) {
+          const reason = `Tirion witness JSON parse failed: ${(err as Error).message}`;
+          return {
+            output: {
+              ...inp,
+              stageExecuted: true,
+              stageStatus: "BLOCKED",
+              isCodePatch: false,
+              tirionAttempt: true,
+              targetId: ob.key,
+              selectedTargetId: ob.key,
+              witnessKey: ob.key,
+              halted: true,
+              haltStatus: "REJECTED",
+              haltReason: reason,
+            },
+            terminalStatus: "REJECTED",
+            error: reason,
+          };
+        }
+        return {
+          output: {
+            ...inp,
+            stageExecuted: true,
+            stageStatus: "EXECUTED",
+            isCodePatch: false,
+            tirionAttempt: true,
+            targetId: ob.key,
+            selectedTargetId: ob.key,
+            witnessKey: ob.key,
+            tirionSessionId: tRes.sessionId,
+            tirionDisposition: tRes.disposition,
+            tirionElapsedMs: tRes.elapsedMs,
+            witnessCandidateJson: parsedCandidate,
+            diffHash: canonicalHash(parsedCandidate),
+          },
+        };
+      }
+
+      // Deterministic/rule witness scenario (no code exec, no expected output)
+      const witnessCandidate: WitnessScenarioJson = {
+        warehouses: ob.seedScenario.warehouses,
+        holidays: ob.seedScenario.holidays ?? [],
+        events: ob.seedScenario.events,
+        transformId: selectedProp,
+      };
+      return {
+        output: {
+          ...inp,
+          stageExecuted: true,
+          stageStatus: "EXECUTED",
+          isCodePatch: false,
+          tirionAttempt: false,
+          targetId: ob.key,
+          selectedTargetId: ob.key,
+          witnessKey: ob.key,
+          witnessCandidateJson: witnessCandidate,
+          diffHash: canonicalHash(witnessCandidate),
+        },
+      };
+    }
+
+    const site = resolveSelectedMutationSite(payload, inp);
+    const rehydratedMut = ctx.ledger.rehydrateRunProgress(ctx.runId, { excludeItemId: itemRow.itemId });
+    // Skip sites already closed by cross-kill from a prior verified test
+    if (rehydratedMut.crossKilledSiteIds.includes(site.siteId)) {
+      return {
+        output: {
+          ...inp,
+          stageExecuted: false,
+          stageStatus: "SKIPPED",
+          patchSkipped: true,
+          isCodePatch: false,
+          tirionAttempt: false,
+          targetId: site.siteId,
+          selectedTargetId: site.siteId,
+          siteId: site.siteId,
+          changes: [],
+          diffHash: canonicalHash([]),
+          triageRationale: "already_cross_killed",
+        },
+      };
+    }
+    // Cap: at most 1 patch attempt per survived site (applies consistently across shift and judge)
+    if (rehydratedMut.attemptedSiteIds.includes(site.siteId)) {
+      return {
+        output: {
+          ...inp,
+          stageExecuted: false,
+          stageStatus: "SKIPPED",
+          patchSkipped: true,
+          isCodePatch: false,
+          tirionAttempt: false,
+          targetId: site.siteId,
+          selectedTargetId: site.siteId,
+          siteId: site.siteId,
+          changes: [],
+          diffHash: canonicalHash([]),
+          triageRationale: "site_patch_cap_reached",
+        },
+      };
+    }
+
     if (ctx.mode === "shift" || (ctx.useTirion && payload.candidateMode === "tirion_live")) {
-      const persistedAttempts = ctx.ledger.rehydrateRunProgress(ctx.runId).tirionPatchAttempts;
+      const persistedAttempts = rehydratedMut.tirionPatchAttempts;
       const currentAttempts = Math.max(
         persistedAttempts,
         ctx.getTirionPatchAttempts ? ctx.getTirionPatchAttempts() : 0
@@ -1782,6 +2809,9 @@ export async function executeItemThroughOmegaCrew(
             patchSkipped: true,
             isCodePatch: false,
             tirionAttempt: false,
+            targetId: site.siteId,
+            selectedTargetId: site.siteId,
+            siteId: site.siteId,
             changes: [],
             diffHash: canonicalHash([]),
             triageRationale: "tirion_patch_budget_reached",
@@ -1794,8 +2824,19 @@ export async function executeItemThroughOmegaCrew(
       fs.mkdirSync(stepArtifactDir, { recursive: true });
       fs.writeFileSync(path.join(stepArtifactDir, "external.invoked"), new Date().toISOString(), "utf8");
       const allowedPaths = (inp.allowedPaths as string[]) ?? [`test/crucible-gen-${site.siteId.slice(0, 10)}.test.ts`];
-      const targetFile = allowedPaths[0];
-      const { stubContent, prompt } = buildTirionShiftPromptAndStub(ctx.repoDir, site, targetFile);
+      const targetFile =
+        typeof inp.tirionTargetFile === "string" && inp.tirionTargetFile.length > 0
+          ? inp.tirionTargetFile
+          : allowedPaths[0];
+      const fallbackBuilt = buildTirionShiftPromptAndStub(
+        ctx.repoDir,
+        site,
+        targetFile,
+        typeof inp.selectedPropertyId === "string" ? inp.selectedPropertyId : `${site.kind}_boundary_kill`
+      );
+      const stubContent =
+        typeof inp.tirionStubContent === "string" ? inp.tirionStubContent : fallbackBuilt.stubContent;
+      const prompt = typeof inp.tirionPrompt === "string" ? inp.tirionPrompt : fallbackBuilt.prompt;
       const tRes = await invokeTirionIsolated({
         repoDir: ctx.repoDir,
         baseSha: ctx.baseSha,
@@ -1811,6 +2852,9 @@ export async function executeItemThroughOmegaCrew(
             stageExecuted: true,
             stageStatus: "BLOCKED",
             tirionAttempt: true,
+            targetId: site.siteId,
+            selectedTargetId: site.siteId,
+            siteId: site.siteId,
             halted: true,
             haltStatus: tRes.disposition === "QUARANTINED" ? "QUARANTINED" : "REJECTED",
             haltReason: cleanErr,
@@ -1830,6 +2874,9 @@ export async function executeItemThroughOmegaCrew(
           stageStatus: "EXECUTED",
           isCodePatch: true,
           tirionAttempt: true,
+          targetId: site.siteId,
+          selectedTargetId: site.siteId,
+          siteId: site.siteId,
           tirionSessionId: tRes.sessionId,
           tirionDisposition: tRes.disposition,
           tirionElapsedMs: tRes.elapsedMs,
@@ -1840,8 +2887,13 @@ export async function executeItemThroughOmegaCrew(
     }
 
     // Deterministic judge harness mode only (never executed in autonomous shift mode).
+    // Strictly binds to Omega's selected target site and selected propertyId when triageCandidates were supplied.
     const mode = payload.candidateMode === "adversarial_reject" ? "adversarial_reject" : "legit_kill";
-    const built = buildDeterministicJudgePatch(site, mode);
+    const selectedPropertyId =
+      typeof inp.selectedPropertyId === "string" && inp.selectedPropertyId.trim().length > 0
+        ? inp.selectedPropertyId.trim()
+        : `${site.kind}_boundary_kill`;
+    const built = buildDeterministicJudgePatch(site, mode, selectedPropertyId);
     return {
       output: {
         ...inp,
@@ -1849,16 +2901,27 @@ export async function executeItemThroughOmegaCrew(
         stageStatus: "EXECUTED",
         isCodePatch: true,
         tirionAttempt: false,
+        targetId: site.siteId,
+        selectedTargetId: site.siteId,
+        selectedPropertyId,
+        siteId: site.siteId,
+        allowedPaths: [built.relPath],
         patchGenerator: mode,
         changes: built.changes,
-        diffHash: canonicalHash(built.changes),
+        diffHash: computePatchDiffHash(built.changes),
       },
     };
   });
 
   // ---- Stage 4: VERIFY (Independent Read-Only 4-Gate Anti-Cheat Verifier + Real Local Candidate Branch) ----
   const verifyTool = makeStageTool("verify", "gate", "verifier_check", async (inp) => {
-    process.stdout.write(`[${ctx.mode}] PID=${process.pid} item=${itemRow.idx} step=verify target=${itemRow.targetKey}\n`);
+    const verifyTargetId =
+      typeof inp.selectedTargetId === "string" && inp.selectedTargetId.trim().length > 0
+        ? inp.selectedTargetId.trim()
+        : typeof inp.targetId === "string" && inp.targetId.trim().length > 0
+          ? inp.targetId.trim()
+          : itemRow.targetKey;
+    process.stdout.write(`[${ctx.mode}] PID=${process.pid} item=${itemRow.idx} step=verify target=${verifyTargetId}\n`);
     maybePauseAtCrashHook(ctx.crashHook, "mid-work", "verify", itemRow.idx);
 
     if (payload.kind === "oracle_slice") {
@@ -1878,6 +2941,97 @@ export async function executeItemThroughOmegaCrew(
       };
     }
 
+    if (payload.kind === "witness" && payload.obligation) {
+      if (inp.patchSkipped === true) {
+        const skipReason =
+          typeof inp.witnessSkippedReason === "string" && inp.witnessSkippedReason.trim().length > 0
+            ? inp.witnessSkippedReason.trim()
+            : "witness_key_cap_reached";
+        const witnessSkipStatus =
+          skipReason === "witness_key_cap_reached"
+            ? "SKIPPED_WITNESS_CAP_REACHED"
+            : `SKIPPED_${skipReason.toUpperCase()}`;
+        return {
+          output: {
+            ...inp,
+            stageExecuted: false,
+            stageStatus: "SKIPPED",
+            isCodePatch: false,
+            verified: false,
+            witnessStatus: witnessSkipStatus,
+            witnessSkippedReason: skipReason,
+            failedGate: null,
+            reasons: [skipReason],
+            baseUnchanged: true,
+          },
+        };
+      }
+      const ob = resolveSelectedWitnessObligation(payload, inp);
+      const rehydratedWitness = ctx.ledger.rehydrateRunProgress(ctx.runId, { excludeItemId: itemRow.itemId });
+      const mergedSeenInputHashes = new Set<string>([
+        ...rehydratedWitness.seenWitnessInputHashes,
+        ...(ctx.seenWitnessInputHashes ?? []),
+      ]);
+      const evalRes = evaluateWitnessCandidate({
+        baseSha: ctx.baseSha,
+        obligation: ob,
+        candidateJson: inp.witnessCandidateJson,
+        seenInputHashes: mergedSeenInputHashes,
+      });
+      const gapMissingExactKey = evalRes.status === "GAP_CLOSED" && !evalRes.matchedObligationKey;
+      const accepted = evalRes.valid && !gapMissingExactKey;
+      if (accepted && ctx.seenWitnessInputHashes) {
+        ctx.seenWitnessInputHashes.add(evalRes.inputHash);
+      }
+      if (!accepted) {
+        const rawReasons = gapMissingExactKey
+          ? [...evalRes.reasons, "GAP_CLOSED requires exact full matchedObligationKey === true."]
+          : [...evalRes.reasons];
+        const cleanReasons = rawReasons.map((r) => sanitizePathsInText(ctx.repoDir, r));
+        const rejectStatus = gapMissingExactKey ? "REJECTED_UNREACHABLE" : evalRes.status;
+        return {
+          output: {
+            ...inp,
+            stageExecuted: true,
+            stageStatus: "BLOCKED",
+            isCodePatch: false,
+            verified: false,
+            targetId: ob.key,
+            selectedTargetId: ob.key,
+            witnessKey: ob.key,
+            witnessInputHash: evalRes.inputHash,
+            witnessStatus: rejectStatus,
+            failedGate: rejectStatus,
+            reasons: cleanReasons,
+            baseUnchanged: true,
+            halted: true,
+            haltStatus: "REJECTED",
+            haltReason: `Witness verifier rejected (${rejectStatus}): ${cleanReasons.join("; ")}`,
+          },
+          terminalStatus: "REJECTED",
+          error: `Witness rejected: ${rejectStatus}`,
+        };
+      }
+      return {
+        output: {
+          ...inp,
+          stageExecuted: true,
+          stageStatus: "EXECUTED",
+          isCodePatch: false,
+          verified: true,
+          targetId: ob.key,
+          selectedTargetId: ob.key,
+          witnessKey: ob.key,
+          witnessInputHash: evalRes.inputHash,
+          witnessStatus: evalRes.status,
+          witnessEval: evalRes,
+          failedGate: null,
+          reasons: [],
+          baseUnchanged: true,
+        },
+      };
+    }
+
     if (inp.patchSkipped === true || inp.isCodePatch === false) {
       return {
         output: {
@@ -1893,10 +3047,11 @@ export async function executeItemThroughOmegaCrew(
       };
     }
 
-    const site = payload.site!;
+    const site = resolveSelectedMutationSite(payload, inp);
     const changes = (inp.changes as CandidateChange[]) ?? [];
     const allowedPaths = (inp.allowedPaths as string[]) ?? [];
-    const persistedKilledSiteIds = ctx.ledger.rehydrateRunProgress(ctx.runId).confirmedKilledSiteIds;
+    const rehydratedMutVerify = ctx.ledger.rehydrateRunProgress(ctx.runId, { excludeItemId: itemRow.itemId });
+    const persistedKilledSiteIds = rehydratedMutVerify.confirmedKilledSiteIds;
     const priorKilledSiteIds = Array.from(
       new Set([
         ...persistedKilledSiteIds,
@@ -1904,8 +3059,47 @@ export async function executeItemThroughOmegaCrew(
         ...(payload.priorKilledSiteIds ?? []),
       ])
     ).filter((id) => id !== site.siteId);
+    const selectedPropertyId =
+      typeof inp.selectedPropertyId === "string" && inp.selectedPropertyId.trim().length > 0
+        ? inp.selectedPropertyId.trim()
+        : undefined;
 
-    // Always use the FULL default baseline test suite and pass real priorKilledSiteIds to Gate 3.
+    const candidateDiffHash = computePatchDiffHash(changes);
+    const conflictingPriorProp =
+      selectedPropertyId !== undefined
+        ? rehydratedMutVerify.acceptedPatchRecords.find(
+            (rec) =>
+              rec.diffHash === candidateDiffHash &&
+              rec.propertyId !== null &&
+              rec.propertyId !== selectedPropertyId
+          )
+        : undefined;
+    if (conflictingPriorProp) {
+      const reason = `Patch diffHash ${candidateDiffHash.slice(0, 12)} was already accepted under property "${conflictingPriorProp.propertyId}"; refusing to approve the identical patch under "${selectedPropertyId}".`;
+      return {
+        output: {
+          ...inp,
+          stageExecuted: true,
+          stageStatus: "BLOCKED",
+          verified: false,
+          targetId: site.siteId,
+          selectedTargetId: site.siteId,
+          selectedPropertyId,
+          siteId: site.siteId,
+          failedGate: "KILL_PROOF",
+          reasons: [reason],
+          diffHash: candidateDiffHash,
+          baseUnchanged: true,
+          halted: true,
+          haltStatus: "REJECTED",
+          haltReason: `Anti-Cheat Verifier rejected at KILL_PROOF: ${reason}`,
+        },
+        terminalStatus: "REJECTED",
+        error: "Rejected at KILL_PROOF",
+      };
+    }
+
+    // Always use the FULL default baseline test suite and pass real priorKilledSiteIds + selectedPropertyId to Gate 4.
     const plan: VerificationPlan = {
       baseSha: ctx.baseSha,
       targetId: site.siteId,
@@ -1913,7 +3107,9 @@ export async function executeItemThroughOmegaCrew(
       allowedPaths,
       maxDiffLines: 60,
       mutationSite: site,
+      selectedPropertyId,
       priorKilledSiteIds,
+      crossKillCandidateSites: ctx.survivedMutationSites,
     };
 
     const verdict: VerificationVerdict = verifyCandidate(ctx.repoDir, ctx.tmpParentDir, plan, changes);
@@ -1925,6 +3121,9 @@ export async function executeItemThroughOmegaCrew(
           stageExecuted: true,
           stageStatus: "BLOCKED",
           verified: false,
+          targetId: site.siteId,
+          selectedTargetId: site.siteId,
+          siteId: site.siteId,
           failedGate: verdict.failedGate,
           reasons: cleanReasons,
           diffHash: verdict.diffHash,
@@ -1938,6 +3137,11 @@ export async function executeItemThroughOmegaCrew(
       };
     }
 
+    const crossKilledSiteIds = verdict.crossKilledSiteIds ?? [];
+    if (crossKilledSiteIds.length > 0 && ctx.onCrossKilledSites) {
+      ctx.onCrossKilledSites(crossKilledSiteIds);
+    }
+
     // Commit verified patch onto an isolated local candidate branch (leaving main immutable).
     const committed = commitCandidateToLocalBranch({
       repoDir: ctx.repoDir,
@@ -1945,7 +3149,7 @@ export async function executeItemThroughOmegaCrew(
       baseSha: ctx.baseSha,
       runId: ctx.runId,
       itemId: itemRow.itemId,
-      targetKey: itemRow.targetKey,
+      targetKey: site.siteId,
       changes,
     });
 
@@ -1956,11 +3160,15 @@ export async function executeItemThroughOmegaCrew(
         stageStatus: "EXECUTED",
         isCodePatch: true,
         verified: true,
+        targetId: site.siteId,
+        selectedTargetId: site.siteId,
+        siteId: site.siteId,
         failedGate: null,
         reasons: [],
         diffHash: verdict.diffHash,
         baseUnchanged: verdict.baseUnchanged,
         priorKilledCheckedCount: priorKilledSiteIds.length,
+        crossKilledSiteIds,
         candidateBranch: committed.candidateBranch,
         candidateHeadSha: committed.candidateHeadSha,
         unifiedDiff: committed.unifiedDiff,
@@ -1976,6 +3184,45 @@ export async function executeItemThroughOmegaCrew(
     const headRes = spawnSync("git", ["-C", ctx.repoDir, "rev-parse", "HEAD"], { encoding: "utf8", windowsHide: true });
     const currentHeadSha = headRes.status === 0 ? headRes.stdout.trim() : "";
     const mainMatchesBase = headRes.status === 0 && currentHeadSha === ctx.baseSha;
+
+    // Witness JSON items are NOT code promotions or mutation kills; gate only checks base immutability.
+    if (payload.kind === "witness") {
+      const verified = Boolean(inp.verified);
+      const ok = mainMatchesBase && verified;
+      const skipReason =
+        typeof inp.witnessSkippedReason === "string" && inp.witnessSkippedReason.trim().length > 0
+          ? inp.witnessSkippedReason.trim()
+          : null;
+      const wStatus =
+        typeof inp.witnessStatus === "string" && inp.witnessStatus.trim().length > 0
+          ? inp.witnessStatus.trim()
+          : ok
+            ? "GAP_CLOSED"
+            : skipReason === "witness_key_cap_reached"
+              ? "SKIPPED_WITNESS_CAP_REACHED"
+              : "WITNESS_HOLD";
+      return {
+        output: {
+          ...inp,
+          stageExecuted: false,
+          stageStatus: "SKIPPED",
+          witnessStatus: wStatus,
+          qualityGate:
+            !ok
+              ? "WITNESS_HOLD"
+              : wStatus === "VIOLATION_CONFIRMED"
+                ? "WITNESS_VIOLATION_CONFIRMED"
+                : wStatus === "GAP_CLOSED"
+                  ? "WITNESS_GAP_CLOSED"
+                  : "WITNESS_HOLD",
+          mainMatchesBase,
+          sonarExecuted: false,
+          sonarStatus: "SKIPPED",
+          sonarPromoted: false,
+        },
+        terminalStatus: ok ? "DONE" : "REJECTED",
+      };
+    }
 
     // Zero-diff oracle slices and skipped items are NOT code patches and are never approved as Sonar promotions.
     if (payload.kind === "oracle_slice" || inp.isCodePatch === false || inp.patchSkipped === true) {
@@ -2035,14 +3282,11 @@ export async function executeItemThroughOmegaCrew(
     });
 
     if (sonarConfig !== null) {
-      const realAnalysisId = typeof sonarEval.binding.analysisId === "string" ? sonarEval.binding.analysisId.trim() : "";
-      const isDateSynthesizedId = /^pr-[^-]+-\d{4}-\d{2}-\d{2}/i.test(realAnalysisId);
       const bindingMatchesCandidate =
         sonarEval.binding.baseSha === ctx.baseSha &&
         sonarEval.binding.headSha === candidateHeadSha &&
         sonarEval.binding.analyzedSha === candidateHeadSha &&
-        realAnalysisId.length > 0 &&
-        !isDateSynthesizedId &&
+        validAnalysisId(sonarEval.binding.analysisId) &&
         candidateHeadSha !== ctx.baseSha;
       const gatePassed = Boolean(inp.verified) && mainMatchesBase && sonarEval.promoted && bindingMatchesCandidate;
       if (!gatePassed) {
@@ -2116,6 +3360,92 @@ export async function executeItemThroughOmegaCrew(
       `.crucible-state/artifacts/${ctx.runId}/${itemRow.itemId}/handover/handover.json`
     );
 
+    if (payload.kind === "witness" && payload.obligation) {
+      const ob = resolveSelectedWitnessObligation(payload, inp);
+      const wEval = (inp.witnessEval as Record<string, unknown> | undefined) ?? {};
+      const verified = Boolean(inp.verified);
+      const skipReason =
+        typeof inp.witnessSkippedReason === "string" && inp.witnessSkippedReason.trim().length > 0
+          ? inp.witnessSkippedReason.trim()
+          : null;
+      const rawWStatus =
+        typeof inp.witnessStatus === "string" && inp.witnessStatus.trim().length > 0
+          ? inp.witnessStatus.trim()
+          : typeof wEval.status === "string" && wEval.status.trim().length > 0
+            ? wEval.status.trim()
+            : null;
+      const isHeldOrSkipped =
+        !verified ||
+        inp.patchSkipped === true ||
+        inp.qualityGate === "WITNESS_HOLD" ||
+        inp.qualityGate === "WITNESS_SKIPPED_CAP";
+      const wStatus = isHeldOrSkipped
+        ? rawWStatus && rawWStatus !== "GAP_CLOSED" && rawWStatus !== "VIOLATION_CONFIRMED"
+          ? rawWStatus
+          : skipReason === "witness_key_cap_reached"
+            ? "SKIPPED_WITNESS_CAP_REACHED"
+            : "WITNESS_HOLD"
+        : rawWStatus ?? "GAP_CLOSED";
+      const qualityGate = isHeldOrSkipped
+        ? "WITNESS_HOLD"
+        : typeof inp.qualityGate === "string" && inp.qualityGate.trim().length > 0
+          ? inp.qualityGate.trim()
+          : wStatus === "VIOLATION_CONFIRMED"
+            ? "WITNESS_VIOLATION_CONFIRMED"
+            : "WITNESS_GAP_CLOSED";
+      const holdReason = isHeldOrSkipped
+        ? skipReason ??
+          (Array.isArray(inp.reasons) && inp.reasons.length > 0
+            ? inp.reasons.map(String).join("; ")
+            : wStatus)
+        : null;
+      const handoverSummary = {
+        entryKind: "witness",
+        itemId: itemRow.itemId,
+        targetKey: ob.key,
+        selectedTargetId: ob.key,
+        selectedPropertyId: String(wEval.transformId ?? inp.selectedPropertyId ?? ob.invariant),
+        remainingTargetIds: Array.isArray(inp.remainingTargetIds) ? inp.remainingTargetIds : [],
+        witnessKey: ob.key,
+        pair: ob.pair,
+        boundary: ob.boundary,
+        stockBucket: ob.stockBucket,
+        invariant: ob.invariant,
+        observedFields: ob.observedFields,
+        transformId: String(wEval.transformId ?? inp.selectedPropertyId ?? ob.invariant),
+        witnessStatus: wStatus,
+        witnessSkippedReason: skipReason,
+        holdReason,
+        violationKind: wEval.violationKind ?? null,
+        expectedSummary: wEval.expectedSummary ?? null,
+        observedSummary: wEval.observedSummary ?? holdReason,
+        reproCount: Number(wEval.reproCount ?? 0),
+        minimalScenario: wEval.minimalScenario ?? ob.seedScenario,
+        beforeAfter: wEval.beforeAfter ?? null,
+        candidateBranch: null,
+        candidateHeadSha: null,
+        verified,
+        qualityGate,
+        sonarPromoted: false,
+        diffHash: String(inp.diffHash ?? ""),
+        addedLines: 0,
+        deletedLines: 0,
+        reproCommand: `node dist/src/crucible/runner.js replay-witness --run-id ${ctx.runId} --item-id ${itemRow.itemId}`,
+        mergeCommand: null,
+        status: wStatus,
+      };
+      writeReceiptAtomic(bundlePath, handoverSummary);
+      return {
+        output: {
+          ...inp,
+          stageExecuted: false,
+          stageStatus: "SKIPPED",
+          handover: handoverSummary,
+          handoverPath: handoverRelPath,
+        },
+      };
+    }
+
     if (payload.kind === "oracle_slice") {
       const sr = (inp.sliceResult as Record<string, unknown> | undefined) ?? {};
       const handoverSummary = {
@@ -2152,21 +3482,54 @@ export async function executeItemThroughOmegaCrew(
     }
 
     if (inp.patchSkipped === true || inp.isCodePatch === false) {
+      const selectedSite = payload.kind === "mutation" && payload.site ? resolveSelectedMutationSite(payload, inp) : null;
+      const rationale = typeof inp.triageRationale === "string" ? inp.triageRationale.trim() : "";
+      const skipDescriptor =
+        rationale === "site_patch_cap_reached"
+          ? {
+              entryKind: "skipped_cap_limit",
+              status: "SKIPPED_SITE_PATCH_CAP_REACHED",
+              qualityGate: "SKIPPED_CAP_LIMIT",
+              skipReason: "site_patch_cap_reached",
+            }
+          : rationale === "tirion_patch_budget_reached"
+            ? {
+                entryKind: "skipped_cap_limit",
+                status: "SKIPPED_PATCH_BUDGET_REACHED",
+                qualityGate: "SKIPPED_CAP_LIMIT",
+                skipReason: "tirion_patch_budget_reached",
+              }
+            : rationale === "already_cross_killed"
+              ? {
+                  entryKind: "already_cross_killed",
+                  status: "SKIPPED_ALREADY_CROSS_KILLED",
+                  qualityGate: "SKIPPED_CROSS_KILLED",
+                  skipReason: "already_cross_killed",
+                }
+              : {
+                  entryKind: "already_killed_scout",
+                  status: "ALREADY_KILLED_BY_BASELINE",
+                  qualityGate: String(inp.qualityGate ?? "SKIPPED_NO_PATCH"),
+                  skipReason: rationale || "already_killed_by_baseline",
+                };
       const handoverSummary = {
-        entryKind: "already_killed_scout",
+        entryKind: skipDescriptor.entryKind,
         itemId: itemRow.itemId,
-        targetKey: itemRow.targetKey,
+        targetKey: selectedSite ? selectedSite.siteId : itemRow.targetKey,
+        selectedTargetId: selectedSite ? selectedSite.siteId : itemRow.targetKey,
+        remainingTargetIds: Array.isArray(inp.remainingTargetIds) ? inp.remainingTargetIds : [],
         candidateBranch: null,
         candidateHeadSha: null,
         verified: false,
-        qualityGate: String(inp.qualityGate ?? "SKIPPED_NO_PATCH"),
+        qualityGate: skipDescriptor.qualityGate,
+        skipReason: skipDescriptor.skipReason,
         sonarPromoted: false,
         diffHash: String(inp.diffHash ?? ""),
         addedLines: 0,
         deletedLines: 0,
         reproCommand: "npm test",
         mergeCommand: null,
-        status: "ALREADY_KILLED_BY_BASELINE",
+        status: skipDescriptor.status,
       };
       writeReceiptAtomic(bundlePath, handoverSummary);
       return {
@@ -2180,6 +3543,8 @@ export async function executeItemThroughOmegaCrew(
       };
     }
 
+    const selectedSite = payload.kind === "mutation" && payload.site ? resolveSelectedMutationSite(payload, inp) : null;
+    const resolvedTargetKey = selectedSite ? selectedSite.siteId : itemRow.targetKey;
     const candidateBranch = String(inp.candidateBranch ?? "");
     const candidateHeadSha = String(inp.candidateHeadSha ?? "");
     const qualityGate = String(inp.qualityGate ?? "LOCAL_VERIFIED_PENDING_SONAR");
@@ -2187,7 +3552,11 @@ export async function executeItemThroughOmegaCrew(
     const handoverSummary = {
       entryKind: "code_patch",
       itemId: itemRow.itemId,
-      targetKey: itemRow.targetKey,
+      targetKey: resolvedTargetKey,
+      siteId: selectedSite ? selectedSite.siteId : undefined,
+      selectedTargetId: resolvedTargetKey,
+      selectedPropertyId: typeof inp.selectedPropertyId === "string" ? inp.selectedPropertyId : null,
+      remainingTargetIds: Array.isArray(inp.remainingTargetIds) ? inp.remainingTargetIds : [],
       candidateBranch,
       candidateHeadSha,
       verified: Boolean(inp.verified),
@@ -2302,15 +3671,17 @@ export async function executeItemThroughOmegaCrew(
     targetKey: itemRow.targetKey,
   };
 
-  if (lastSavedCp && lastSavedCp.omegaCheckpointJson) {
-    const resumeCp = JSON.parse(lastSavedCp.omegaCheckpointJson) as AgentWorkflowCheckpoint;
-    await omegaRunner.resume(
-      wf.workflow,
-      { input: initialStageInput },
-      { checkpoint: resumeCp, runId: ctx.runId }
-    );
-  } else {
-    await omegaRunner.run(wf.workflow, { input: initialStageInput });
+  const wfRunResult =
+    lastSavedCp && lastSavedCp.omegaCheckpointJson
+      ? await omegaRunner.resume(
+          wf.workflow,
+          { input: initialStageInput },
+          { checkpoint: JSON.parse(lastSavedCp.omegaCheckpointJson) as AgentWorkflowCheckpoint, runId: ctx.runId }
+        )
+      : await omegaRunner.run(wf.workflow, { input: initialStageInput });
+
+  if (wfRunResult && typeof wfRunResult === "object" && "status" in wfRunResult && wfRunResult.status === "failed") {
+    throw new Error(`Omega workflow execution failed for item ${itemRow.itemId}: ${JSON.stringify(wfRunResult)}`);
   }
 
   const refreshed = ctx.ledger.getQueueItems(ctx.runId).find((q) => q.itemId === itemRow.itemId);

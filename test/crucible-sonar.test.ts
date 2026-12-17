@@ -19,8 +19,10 @@ import {
   evaluateSonarPromotionGate,
   fetchSonarIssues,
   readSonarConfigFromEnv,
+  validAnalysisId,
   type SonarConfig,
 } from "../src/crucible/sonar.js";
+import { checkCandidateFromLedger } from "../src/crucible/runner.js";
 
 interface MockHandlerResult {
   readonly statusCode?: number;
@@ -104,6 +106,7 @@ function makeHealthyHandler(headSha: string, analysisId = "AX-analysis-001"): Ro
       return {
         body: {
           component: {
+            key: "nightshift-crucible-demo",
             measures: [
               { metric: "new_coverage", period: { value: "88.5" } },
               { metric: "new_duplicated_lines_density", period: { value: "0.4" } },
@@ -391,6 +394,7 @@ test("Sonar 8/8: fetchSonarIssues reads real issues and small-diff (<20 lines) c
       return {
         body: {
           component: {
+            key: "nightshift-crucible-demo",
             measures: [
               { metric: "new_coverage", period: { value: "72.0" } },
               { metric: "new_duplicated_lines_density", period: { value: "0.0" } },
@@ -460,6 +464,7 @@ test("Sonar required measures: missing any of the 5 required new-code metrics bl
       return {
         body: {
           component: {
+            key: "nightshift-crucible-demo",
             measures: [{ metric: "new_lines", period: { value: "8" } }],
           },
         },
@@ -487,6 +492,7 @@ test("Sonar required measures: missing any of the 5 required new-code metrics bl
       return {
         body: {
           component: {
+            key: "nightshift-crucible-demo",
             measures: [
               { metric: "new_coverage", period: { value: "95.0" } },
               { metric: "new_duplicated_lines_density", period: { value: "0.0" } },
@@ -828,7 +834,7 @@ test("Sonar measure parsing: rejects null, empty string, and whitespace-only val
           const measures = Object.entries(baseMeasures).map(([k, v]) =>
             k === metric ? bad.makeEntry(k) : { metric: k, period: { value: v } }
           );
-          return { body: { component: { measures } } };
+          return { body: { component: { key: "nightshift-crucible-demo", measures } } };
         }
         return healthy(pathname, params, auth);
       }, async (baseUrl) => {
@@ -846,5 +852,467 @@ test("Sonar measure parsing: rejects null, empty string, and whitespace-only val
         );
       });
     }
+  }
+});
+
+test("Sonar promotion parity: shared validAnalysisId enforces identical verdict in evaluateSonarPromotionGate and crew.ts across valid/synthetic/wrong-SHA/mixed/missing-metric", async () => {
+  // Direct shared helper assertions
+  assert.equal(validAnalysisId("AX-real-analysis-42"), true);
+  assert.equal(validAnalysisId(""), false);
+  assert.equal(validAnalysisId("   \t"), false);
+  assert.equal(validAnalysisId("pr-4-2026-12-17"), false);
+  assert.equal(validAnalysisId("PR-42-2026-12-17T06:00:00Z"), false);
+  assert.equal(validAnalysisId("2026-12-17"), false);
+  assert.equal(validAnalysisId(null), false);
+
+  const repoDir = process.cwd();
+  const headRes = spawnSync("git", ["-C", repoDir, "rev-parse", "HEAD"], { encoding: "utf8", windowsHide: true });
+  assert.equal(headRes.status, 0);
+  const baseSha = headRes.stdout.trim();
+  const tmpParent = path.resolve(process.env.CRUCIBLE_TMP_DIR ?? os.tmpdir());
+  fs.mkdirSync(tmpParent, { recursive: true });
+  const tmpDir = fs.mkdtempSync(path.join(tmpParent, "crucible-sonar-parity-"));
+  const { survivedJudgeSite, priorKilledSiteIds } = discoverRepresentativeJudgeSites(repoDir);
+  const createdBranches: string[] = [];
+
+  type ParityCase = "valid_pr" | "synthetic_date_id" | "wrong_sha" | "mixed_analysis" | "missing_metric";
+  const cases: ReadonlyArray<{ readonly name: ParityCase; readonly expectPromoted: boolean }> = [
+    { name: "valid_pr", expectPromoted: true },
+    { name: "synthetic_date_id", expectPromoted: false },
+    { name: "wrong_sha", expectPromoted: false },
+    { name: "mixed_analysis", expectPromoted: false },
+    { name: "missing_metric", expectPromoted: false },
+  ];
+
+  const buildCaseHandler = (c: ParityCase, resolveCandSha: () => string): RouteHandler => {
+    return (pathname, params, auth) => {
+      const candSha = resolveCandSha();
+      const healthy = makeHealthyHandler(candSha, "AX-pr-valid-4");
+      if (c === "valid_pr") {
+        if (pathname === "/api/project_analyses/search") return { body: { analyses: [] } };
+        if (pathname === "/api/project_pull_requests/list") {
+          return {
+            body: {
+              pullRequests: [
+                {
+                  key: "4",
+                  branch: "crucible/cand",
+                  base: "main",
+                  analysisDate: "2026-12-17T06:20:00+0000",
+                  analysisId: "AX-pr-valid-4",
+                  commit: { sha: candSha },
+                  status: { qualityGateStatus: "OK" },
+                },
+              ],
+            },
+          };
+        }
+        return healthy(pathname, params, auth);
+      }
+      if (c === "synthetic_date_id") {
+        if (pathname === "/api/project_analyses/search") return { body: { analyses: [] } };
+        if (pathname === "/api/project_pull_requests/list") {
+          return {
+            body: {
+              pullRequests: [
+                {
+                  key: "4",
+                  analysisDate: "2026-12-17T06:20:00+0000",
+                  analysisId: "pr-4-2026-12-17",
+                  commit: { sha: candSha },
+                  status: { qualityGateStatus: "OK" },
+                },
+              ],
+            },
+          };
+        }
+        return healthy(pathname, params, auth);
+      }
+      if (c === "wrong_sha") {
+        if (pathname === "/api/project_analyses/search") return { body: { analyses: [] } };
+        if (pathname === "/api/project_pull_requests/list") {
+          return {
+            body: {
+              pullRequests: [
+                {
+                  key: "4",
+                  analysisDate: "2026-12-17T06:20:00+0000",
+                  analysisId: "AX-pr-wrong-sha",
+                  commit: { sha: baseSha },
+                  status: { qualityGateStatus: "OK" },
+                },
+              ],
+            },
+          };
+        }
+        return healthy(pathname, params, auth);
+      }
+      if (c === "mixed_analysis") {
+        if (pathname === "/api/project_analyses/search") {
+          return { body: { analyses: [{ key: "AX-missing-sha", date: "2026-12-17T06:00:00+0000" }] } };
+        }
+        if (pathname === "/api/project_pull_requests/list") {
+          return {
+            body: {
+              pullRequests: [
+                {
+                  key: "4",
+                  analysisDate: "2026-12-17T06:20:00+0000",
+                  analysisId: "AX-other-pr",
+                  commit: { sha: candSha },
+                  status: { qualityGateStatus: "OK" },
+                },
+              ],
+            },
+          };
+        }
+        return healthy(pathname, params, auth);
+      }
+      // missing_metric
+      if (pathname === "/api/project_analyses/search") return { body: { analyses: [] } };
+      if (pathname === "/api/project_pull_requests/list") {
+        return {
+          body: {
+            pullRequests: [
+              {
+                key: "4",
+                analysisDate: "2026-12-17T06:20:00+0000",
+                analysisId: "AX-pr-missing-metric",
+                commit: { sha: candSha },
+                status: { qualityGateStatus: "OK" },
+              },
+            ],
+          },
+        };
+      }
+      if (pathname === "/api/measures/component") {
+        return {
+          body: {
+            component: {
+              key: "nightshift-crucible-demo",
+              measures: [
+                { metric: "new_coverage", period: { value: "90.0" } },
+                { metric: "new_duplicated_lines_density", period: { value: "0.0" } },
+                { metric: "new_vulnerabilities", period: { value: "0" } },
+                { metric: "new_maintainability_rating", period: { value: "1" } },
+              ],
+            },
+          },
+        };
+      }
+      return healthy(pathname, params, auth);
+    };
+  };
+
+  try {
+    for (const tc of cases) {
+      const runId = `par-${tc.name.slice(0, 5)}-${randomUUID().slice(0, 4)}`;
+      const branchPattern = `crucible/cand-${runId.slice(0, 12)}-*`;
+      let observedCandSha: string | null = null;
+      const resolveSha = (): string => {
+        if (!observedCandSha) {
+          const listRes = spawnSync(
+            "git",
+            ["-C", repoDir, "branch", "--list", branchPattern, "--format=%(refname:short) %(objectname)"],
+            { encoding: "utf8", windowsHide: true }
+          );
+          const lines = (listRes.stdout ?? "").split(/\r?\n/).filter((l) => l.trim().length > 0);
+          if (lines.length > 0) {
+            const [bName, sha] = lines[lines.length - 1].trim().split(/\s+/);
+            if (bName && !createdBranches.includes(bName)) createdBranches.push(bName);
+            observedCandSha = sha ?? null;
+          }
+        }
+        return observedCandSha ?? "1111111111111111111111111111111111111111";
+      };
+
+      await withLoopbackSonarServer(buildCaseHandler(tc.name, resolveSha), async (baseUrl) => {
+        const prevEnv = {
+          SONAR_HOST_URL: process.env.SONAR_HOST_URL,
+          SONAR_PROJECT_KEY: process.env.SONAR_PROJECT_KEY,
+          SONAR_TOKEN: process.env.SONAR_TOKEN,
+          SONAR_PR: process.env.SONAR_PR,
+          SONAR_BRANCH: process.env.SONAR_BRANCH,
+        };
+        process.env.SONAR_HOST_URL = baseUrl;
+        process.env.SONAR_PROJECT_KEY = "nightshift-crucible-demo";
+        process.env.SONAR_TOKEN = "local-mock-token-123";
+        process.env.SONAR_PR = "4";
+        delete process.env.SONAR_BRANCH;
+
+        const dbPath = path.join(tmpDir, `crucible-${runId}.db`);
+        const jsonlPath = path.join(tmpDir, `${runId}.jsonl`);
+        const ledger = new CrucibleLedger(dbPath);
+        try {
+          const { workflowHash } = buildStaticCrucibleWorkflowDefinition();
+          const itemId = computeItemId(baseSha, "mutation", survivedJudgeSite.siteId, `par-${tc.name}`, CRUCIBLE_POLICY_HASH);
+          const payload: ItemWorkflowPayload = {
+            itemId,
+            itemIdx: 0,
+            kind: "mutation",
+            site: survivedJudgeSite,
+            candidateMode: "legit_kill",
+            priorKilledSiteIds,
+          };
+          const acquired = ledger.acquireOrResumeRun({
+            runId,
+            mode: "judge",
+            baseSha,
+            workflowHash,
+            policyHash: CRUCIBLE_POLICY_HASH,
+            initialInput: { runId, case: tc.name },
+            queue: [{ itemId, idx: 0, kind: "mutation", targetKey: survivedJudgeSite.siteId, payload: payload as unknown as Record<string, unknown> }],
+            monoElapsedS: 0,
+          });
+          const [itemRow] = ledger.getQueueItems(runId);
+          const crewRes = await executeItemThroughOmegaCrew(
+            {
+              runId,
+              mode: "judge",
+              epoch: acquired.epoch,
+              baseSha,
+              repoDir,
+              tmpParentDir: tmpDir,
+              stateDir: tmpDir,
+              jsonlPath,
+              ledger,
+              runStartMonoMs: performance.now(),
+              crashHook: null,
+            },
+            itemRow
+          );
+          const candBranch = typeof crewRes.outcome.candidateBranch === "string" ? crewRes.outcome.candidateBranch : null;
+          if (candBranch && !createdBranches.includes(candBranch)) createdBranches.push(candBranch);
+
+          const candSha = resolveSha();
+          const directRes = await evaluateSonarPromotionGate({
+            config: makeConfig(baseUrl, { pullRequest: "4", branch: undefined }),
+            baseSha,
+            expectedHeadSha: candSha,
+            currentBaseSha: baseSha,
+          });
+
+          // Exact parity between sonar.ts and crew.ts
+          assert.equal(directRes.promoted, tc.expectPromoted, `sonar.ts mismatch on ${tc.name}`);
+          assert.equal(Boolean(crewRes.outcome.sonarPromoted), tc.expectPromoted, `crew.ts mismatch on ${tc.name}`);
+          assert.equal(directRes.promoted, Boolean(crewRes.outcome.sonarPromoted), `parity broken on ${tc.name}`);
+
+          // Also verify check-candidate receipt on valid_pr & synthetic_date_id
+          if (tc.name === "valid_pr" || tc.name === "synthetic_date_id") {
+            const checked = await checkCandidateFromLedger({
+              repoDir,
+              runId,
+              itemId,
+              stateDir: tmpDir,
+              sonarConfig: makeConfig(baseUrl, { pullRequest: "4", branch: undefined }),
+            });
+            assert.equal(fs.existsSync(checked.receiptPath), true, "Separate verified receipt file must exist");
+            assert.equal(checked.receipt.promoted, tc.expectPromoted);
+            assert.equal(checked.receipt.status, tc.expectPromoted ? "VERIFIED" : "HOLD");
+            assert.equal(checked.receipt.receiptHash.length, 64);
+          }
+        } finally {
+          ledger.close();
+          for (const [k, v] of Object.entries(prevEnv)) {
+            if (v === undefined) delete process.env[k];
+            else process.env[k] = v;
+          }
+        }
+      });
+    }
+
+    // Fail-closed offline check-candidate (missing run + offline unconfigured)
+    const missingCheck = await checkCandidateFromLedger({
+      repoDir,
+      runId: "nonexistent-run-000",
+      itemId: "nonexistent-item",
+      stateDir: tmpDir,
+      sonarConfig: null,
+    });
+    assert.equal(missingCheck.receipt.promoted, false);
+    assert.equal(missingCheck.receipt.status, "HOLD");
+    assert.equal(fs.existsSync(missingCheck.receiptPath), true);
+  } finally {
+    for (const b of createdBranches) {
+      spawnSync("git", ["-C", repoDir, "branch", "-D", b], { windowsHide: true });
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Sonar fail-closed gate: HOLD on empty/malformed hotspots JSON {} and missing/mismatched component.key", async () => {
+  const baseSha = "888eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee0";
+  const headSha = "888eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+  const healthy = makeHealthyHandler(headSha, "AX-hotspots-analysis-1");
+
+  // 1) Empty hotspots JSON {} -> BLOCKED
+  await withLoopbackSonarServer((pathname, params, auth) => {
+    if (pathname === "/api/hotspots/search") {
+      return { body: {} };
+    }
+    return healthy(pathname, params, auth);
+  }, async (baseUrl) => {
+    const res = await evaluateSonarPromotionGate({
+      config: makeConfig(baseUrl),
+      baseSha,
+      expectedHeadSha: headSha,
+      currentBaseSha: baseSha,
+    });
+    assert.equal(res.promoted, false);
+    assert.equal(res.status, "BLOCKED");
+    assert.ok(res.reasons.some((r) => /hotspots/i.test(r)), `Expected hotspots reason, got: ${res.reasons.join("; ")}`);
+  });
+
+  // 2) Malformed hotspots (missing paging.total or non-array hotspots) -> BLOCKED
+  for (const badBody of [{ hotspots: [] }, { paging: { total: 0 } }, { paging: { total: -1 }, hotspots: [] }]) {
+    await withLoopbackSonarServer((pathname, params, auth) => {
+      if (pathname === "/api/hotspots/search") return { body: badBody };
+      return healthy(pathname, params, auth);
+    }, async (baseUrl) => {
+      const res = await evaluateSonarPromotionGate({
+        config: makeConfig(baseUrl),
+        baseSha,
+        expectedHeadSha: headSha,
+        currentBaseSha: baseSha,
+      });
+      assert.equal(res.promoted, false);
+      assert.equal(res.status, "BLOCKED");
+    });
+  }
+
+  // 3) Missing component.key -> BLOCKED
+  await withLoopbackSonarServer((pathname, params, auth) => {
+    if (pathname === "/api/measures/component") {
+      const orig = healthy(pathname, params, auth).body as { component: { measures: unknown[] } };
+      return { body: { component: { measures: orig.component.measures } } };
+    }
+    return healthy(pathname, params, auth);
+  }, async (baseUrl) => {
+    const res = await evaluateSonarPromotionGate({
+      config: makeConfig(baseUrl),
+      baseSha,
+      expectedHeadSha: headSha,
+      currentBaseSha: baseSha,
+    });
+    assert.equal(res.promoted, false);
+    assert.equal(res.status, "BLOCKED");
+    assert.ok(res.reasons.some((r) => /component\.key/i.test(r)));
+  });
+
+  // 4) Mismatched component.key -> BLOCKED
+  await withLoopbackSonarServer((pathname, params, auth) => {
+    if (pathname === "/api/measures/component") {
+      const orig = healthy(pathname, params, auth).body as { component: { measures: unknown[] } };
+      return { body: { component: { key: "different-project-key", measures: orig.component.measures } } };
+    }
+    return healthy(pathname, params, auth);
+  }, async (baseUrl) => {
+    const res = await evaluateSonarPromotionGate({
+      config: makeConfig(baseUrl),
+      baseSha,
+      expectedHeadSha: headSha,
+      currentBaseSha: baseSha,
+    });
+    assert.equal(res.promoted, false);
+    assert.equal(res.status, "BLOCKED");
+    assert.ok(res.reasons.some((r) => /component\.key mismatch/i.test(r)));
+  });
+
+  // 5) check-candidate with recorded verified candidate returns HOLD on empty hotspots {} and mismatched component.key
+  const repoDir = process.cwd();
+  const realBaseSha = spawnSync("git", ["-C", repoDir, "rev-parse", "HEAD"], { encoding: "utf8", windowsHide: true }).stdout.trim();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "crucible-sonar-check-"));
+  const runId = `sonar-chk-${randomUUID().slice(0, 8)}`;
+  const itemId = "item-sonar-chk-0";
+  const candSha = "999fffffffffffffffffffffffffffffffffffff";
+  try {
+    const dbPath = path.join(tmpDir, `crucible-${runId}.db`);
+    const ledger = new CrucibleLedger(dbPath);
+    try {
+      const { workflowHash } = buildStaticCrucibleWorkflowDefinition();
+      ledger.acquireOrResumeRun({
+        runId,
+        mode: "judge",
+        baseSha: realBaseSha,
+        workflowHash,
+        policyHash: CRUCIBLE_POLICY_HASH,
+        initialInput: { runId },
+        queue: [{ itemId, idx: 0, kind: "mutation", targetKey: "site-sonar-chk", payload: { itemId } }],
+        monoElapsedS: 0,
+      });
+      ledger.commitStepDoneAtomic({
+        runId,
+        epoch: 1,
+        baseSha: realBaseSha,
+        workflowHash,
+        policyHash: CRUCIBLE_POLICY_HASH,
+        itemId,
+        step: "handover",
+        nextStep: null,
+        inputHash: "sonar-chk-in",
+        key: `ns1/${runId}/${itemId}/handover/sonar-chk-in`,
+        effectKind: "handover_bundle",
+        terminalStatus: "DONE",
+        queueState: "DONE",
+        omegaCheckpoint: {
+          version: 1,
+          runId,
+          phase: "after_superstep",
+          completedNodeIds: ["handover"],
+        } as unknown as Parameters<CrucibleLedger["commitStepDoneAtomic"]>[0]["omegaCheckpoint"],
+        output: {
+          verified: true,
+          candidateBranch: "crucible/cand-sonar-mock",
+          candidateHeadSha: candSha,
+          handover: {
+            verified: true,
+            candidateBranch: "crucible/cand-sonar-mock",
+            candidateHeadSha: candSha,
+          },
+        },
+        outputHash: "sonar-chk-out",
+        artifactPath: null,
+        elapsedMs: 10,
+        monoElapsedS: 0.1,
+      });
+    } finally {
+      ledger.close();
+    }
+
+    const candHealthy = makeHealthyHandler(candSha, "AX-sonar-cand");
+    await withLoopbackSonarServer((pathname, params, auth) => {
+      if (pathname === "/api/hotspots/search") return { body: {} };
+      return candHealthy(pathname, params, auth);
+    }, async (baseUrl) => {
+      const checked = await checkCandidateFromLedger({
+        repoDir,
+        runId,
+        itemId,
+        stateDir: tmpDir,
+        sonarConfig: makeConfig(baseUrl),
+      });
+      assert.equal(checked.receipt.status, "HOLD");
+      assert.equal(checked.receipt.promoted, false);
+    });
+
+    await withLoopbackSonarServer((pathname, params, auth) => {
+      if (pathname === "/api/measures/component") {
+        const orig = candHealthy(pathname, params, auth).body as { component: { measures: unknown[] } };
+        return { body: { component: { key: "other-project", measures: orig.component.measures } } };
+      }
+      return candHealthy(pathname, params, auth);
+    }, async (baseUrl) => {
+      const checked = await checkCandidateFromLedger({
+        repoDir,
+        runId,
+        itemId,
+        stateDir: tmpDir,
+        sonarConfig: makeConfig(baseUrl),
+      });
+      assert.equal(checked.receipt.status, "HOLD");
+      assert.equal(checked.receipt.promoted, false);
+    });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

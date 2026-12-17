@@ -14,26 +14,30 @@ import {
   canonicalHash,
   computeIdempotencyKey,
   computeItemId,
+  computeQueueManifestHash,
   resolveDefaultDbPath,
   resolveDefaultStateDir,
   resolveDefaultTmpDir,
   type QueueItemSeed,
 } from "./ledger.js";
 import {
+  CRUCIBLE_POLICY,
   CRUCIBLE_POLICY_HASH,
   buildOracleSliceSpecs,
   buildStaticCrucibleWorkflowDefinition,
   classifyMutationBatchWithOmega,
   commitCandidateToLocalBranch,
   discoverRepresentativeJudgeSites,
+  dispatchOmegaTriage,
   executeItemThroughOmegaCrew,
   invokeTirionIsolated,
   readCrashHookFromEnv,
   runCrossPropertyOracleSlice,
   type ItemWorkflowPayload,
+  type TriageCandidate,
 } from "./crew.js";
 import { generateMorningReportFromJsonl } from "./morning-report.js";
-import { createOverlayTypeChecker, discoverMutationSites } from "./mutator.js";
+import { createOverlayTypeChecker, discoverMutationSites, type MutationSite } from "./mutator.js";
 import {
   copyDistWithoutSourceMaps,
   evaluateSingleSiteInTemp,
@@ -41,7 +45,21 @@ import {
   loadProjectCompilerOptions,
   selectStratifiedSample,
 } from "./mutator-runner.js";
-import { verifyCandidate, type VerificationPlan } from "./verifier.js";
+import {
+  WITNESS_TRANSFORM_IDS,
+  computeBaselineSuiteHash,
+  enumerateReachableUntestedTransitions,
+  evaluateWitnessCandidate,
+  type WitnessObligation,
+  type WitnessScenarioJson,
+} from "./obligations.js";
+import {
+  evaluateSonarPromotionGate,
+  readSonarConfigFromEnv,
+  validAnalysisId,
+  type SonarConfig,
+} from "./sonar.js";
+import { listDefaultBaselineTests, verifyCandidate, type VerificationPlan } from "./verifier.js";
 
 function parseArgValue(argv: readonly string[], flag: string): string | undefined {
   const idx = argv.indexOf(flag);
@@ -159,15 +177,98 @@ export function buildJudgeQueue(repoDir: string, baseSha: string, itemCount: num
 
 export interface BuildShiftQueueOptions {
   readonly maxMutations?: number;
+  readonly maxWitnesses?: number;
+  readonly includeWitness?: boolean;
   readonly oracleSliceCount?: number;
   readonly streamsPerSlice?: number;
   readonly maxTotalItems?: number;
+  readonly triageBatchSize?: number;
+  readonly excludeSiteIds?: ReadonlySet<string>;
+  readonly excludeWitnessKeys?: ReadonlySet<string>;
+  readonly precomputedObligations?: readonly WitnessObligation[];
+}
+
+export interface PilotExclusionsFile {
+  readonly runId: string;
+  readonly baseSha: string;
+  readonly updatedUtc: string;
+  readonly excludedPilotWitnessKeys: readonly string[];
+  readonly excludedPilotSiteIds: readonly string[];
+}
+
+export function savePilotExclusions(filePath: string, data: PilotExclusionsFile): void {
+  const abs = path.resolve(filePath);
+  fs.mkdirSync(path.dirname(abs), { recursive: true });
+  const mergedWitnessKeys = new Set<string>(data.excludedPilotWitnessKeys);
+  const mergedSiteIds = new Set<string>(data.excludedPilotSiteIds);
+  if (fs.existsSync(abs)) {
+    try {
+      const existing = JSON.parse(fs.readFileSync(abs, "utf8")) as Partial<PilotExclusionsFile>;
+      if (existing.baseSha === data.baseSha) {
+        for (const k of existing.excludedPilotWitnessKeys ?? []) {
+          if (typeof k === "string" && k.trim().length > 0) mergedWitnessKeys.add(k.trim());
+        }
+        for (const s of existing.excludedPilotSiteIds ?? []) {
+          if (typeof s === "string" && s.trim().length > 0) mergedSiteIds.add(s.trim());
+        }
+      }
+    } catch {
+      // Overwrite malformed legacy file cleanly.
+    }
+  }
+  const payload: PilotExclusionsFile = {
+    runId: data.runId,
+    baseSha: data.baseSha,
+    updatedUtc: data.updatedUtc,
+    excludedPilotWitnessKeys: Array.from(mergedWitnessKeys),
+    excludedPilotSiteIds: Array.from(mergedSiteIds),
+  };
+  const tmp = `${abs}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+  fs.renameSync(tmp, abs);
+}
+
+export function loadPilotExclusions(filePath: string): {
+  readonly filePath: string;
+  readonly raw: PilotExclusionsFile;
+  readonly excludeWitnessKeys: ReadonlySet<string>;
+  readonly excludeSiteIds: ReadonlySet<string>;
+} {
+  const abs = path.resolve(filePath);
+  const parsed = JSON.parse(fs.readFileSync(abs, "utf8")) as Partial<PilotExclusionsFile>;
+  if (
+    parsed === null ||
+    typeof parsed !== "object" ||
+    !Array.isArray(parsed.excludedPilotWitnessKeys) ||
+    !Array.isArray(parsed.excludedPilotSiteIds)
+  ) {
+    throw new Error(`Invalid pilot-exclusions.json format at ${abs}.`);
+  }
+  const witnessKeys = parsed.excludedPilotWitnessKeys.filter(
+    (k): k is string => typeof k === "string" && k.trim().length > 0
+  );
+  const siteIds = parsed.excludedPilotSiteIds.filter(
+    (s): s is string => typeof s === "string" && s.trim().length > 0
+  );
+  return {
+    filePath: abs,
+    raw: {
+      runId: typeof parsed.runId === "string" ? parsed.runId : "",
+      baseSha: typeof parsed.baseSha === "string" ? parsed.baseSha : "",
+      updatedUtc: typeof parsed.updatedUtc === "string" ? parsed.updatedUtc : "",
+      excludedPilotWitnessKeys: witnessKeys,
+      excludedPilotSiteIds: siteIds,
+    },
+    excludeWitnessKeys: new Set(witnessKeys),
+    excludeSiteIds: new Set(siteIds),
+  };
 }
 
 /**
  * Real autonomous shift queue completely decoupled from the deterministic judge harness.
- * Builds from the FULL M1-M5 mutation pool across all src/domain + src/cli targets
- * followed by disjoint 50k-stream cross-property oracle slices (zero cheat fixtures, zero 3-5 cap).
+ * Alternates M1-M5 mutation targets across src/domain + src/cli with reachable untested
+ * witness transition obligations (excluding any pilot-measured targets), followed by
+ * disjoint 50k-stream cross-property oracle slices (zero cheat fixtures, zero fixed 24 cap).
  */
 export function buildShiftQueue(
   repoDir: string,
@@ -177,12 +278,36 @@ export function buildShiftQueue(
   const compilerOptions = loadProjectCompilerOptions(repoDir);
   const targetFiles = listDomainTargetFiles(repoDir);
   const discovered = discoverMutationSites(repoDir, targetFiles, compilerOptions, true);
+  const filteredSites = opts?.excludeSiteIds
+    ? discovered.sites.filter((s) => !opts.excludeSiteIds!.has(s.siteId))
+    : discovered.sites;
 
   const mutationLimit =
     opts?.maxMutations !== undefined && Number.isInteger(opts.maxMutations) && opts.maxMutations >= 0
-      ? Math.min(opts.maxMutations, discovered.sites.length)
-      : discovered.sites.length;
-  const selectedSites = discovered.sites.slice(0, mutationLimit);
+      ? Math.min(opts.maxMutations, filteredSites.length)
+      : filteredSites.length;
+  const selectedSites = filteredSites.slice(0, mutationLimit);
+
+  let selectedObligations: readonly WitnessObligation[] = [];
+  if (opts?.includeWitness !== false) {
+    if (opts?.precomputedObligations !== undefined) {
+      selectedObligations = opts.excludeWitnessKeys
+        ? opts.precomputedObligations.filter((o) => !opts.excludeWitnessKeys!.has(o.key))
+        : opts.precomputedObligations;
+    } else {
+      const witnessDisc = enumerateReachableUntestedTransitions({
+        repoDir,
+        baseSha,
+        tmpParentDir: resolveDefaultTmpDir(),
+        excludeKeys: opts?.excludeWitnessKeys,
+        maxObligations: opts?.maxWitnesses,
+      });
+      selectedObligations = witnessDisc.obligations;
+    }
+    if (opts?.maxWitnesses !== undefined && Number.isInteger(opts.maxWitnesses) && opts.maxWitnesses >= 0) {
+      selectedObligations = selectedObligations.slice(0, opts.maxWitnesses);
+    }
+  }
 
   const oracleSliceCount =
     opts?.oracleSliceCount !== undefined && Number.isInteger(opts.oracleSliceCount) && opts.oracleSliceCount >= 0
@@ -196,24 +321,107 @@ export function buildShiftQueue(
 
   const seeds: QueueItemSeed[] = [];
   let idx = 0;
+  const rawBatchSize = opts?.triageBatchSize ?? 2;
+  const batchSize =
+    Number.isInteger(rawBatchSize) && rawBatchSize >= 1 ? Math.min(5, rawBatchSize) : 2;
 
-  for (const site of selectedSites) {
-    const itemId = computeItemId(baseSha, "mutation", site.siteId, "shift-m1m5", CRUCIBLE_POLICY_HASH);
-    const payload: ItemWorkflowPayload = {
-      itemId,
-      itemIdx: idx,
-      kind: "mutation",
-      site,
-      candidateMode: "tirion_live",
-    };
-    seeds.push({
-      itemId,
-      idx,
-      kind: "mutation",
-      targetKey: site.siteId,
-      payload: payload as unknown as Record<string, unknown>,
-    });
-    idx += 1;
+  // Partition into strictly DISJOINT candidate slices across slots (zero target overlap between slots)
+  const mutationBatches: MutationSite[][] = [];
+  for (let start = 0; start < selectedSites.length; start += batchSize) {
+    mutationBatches.push(selectedSites.slice(start, start + batchSize));
+  }
+  const witnessBatches: WitnessObligation[][] = [];
+  for (let start = 0; start < selectedObligations.length; start += batchSize) {
+    witnessBatches.push(selectedObligations.slice(start, start + batchSize));
+  }
+
+  const maxInterleave = Math.max(mutationBatches.length, witnessBatches.length);
+
+  // Alternate disjoint M1-M5 mutation batches and disjoint reachable untested witness batches
+  for (let b = 0; b < maxInterleave; b += 1) {
+    if (b < mutationBatches.length) {
+      const batchSlice = mutationBatches[b];
+      const site = batchSlice[0];
+      const batchId = `shift-mut-b${b + 1}`;
+      const triageCandidates: TriageCandidate[] = batchSlice.map((s) => ({
+        targetId: s.siteId,
+        kind: "mutation",
+        allowedProperties: [`${s.kind}_boundary_kill`, `${s.kind}_invariant_kill`],
+        summary: `${s.kind} ${s.relPath}:${s.line} (${s.originalText} -> ${s.replacementText})`,
+        missingEvidence: `Uncovered ${s.kind} boundary at ${s.relPath}:${s.line}`,
+        site: s,
+      }));
+      const slotCandidateSpec = triageCandidates.map((c) => ({
+        targetId: c.targetId,
+        allowedProperties: [...c.allowedProperties],
+      }));
+      const itemId = computeItemId(
+        baseSha,
+        "mutation",
+        site.siteId,
+        `shift-m1m5-b${b}:${canonicalHash(slotCandidateSpec)}`,
+        CRUCIBLE_POLICY_HASH
+      );
+      const payload: ItemWorkflowPayload = {
+        itemId,
+        itemIdx: idx,
+        kind: "mutation",
+        site,
+        batchId,
+        triageCandidates,
+        candidateMode: "tirion_live",
+      };
+      seeds.push({
+        itemId,
+        idx,
+        kind: "mutation",
+        targetKey: site.siteId,
+        payload: payload as unknown as Record<string, unknown>,
+      });
+      idx += 1;
+    }
+
+    if (b < witnessBatches.length) {
+      const batchSlice = witnessBatches[b];
+      const ob = batchSlice[0];
+      const batchId = `shift-wit-b${b + 1}`;
+      const triageCandidates: TriageCandidate[] = batchSlice.map((o) => ({
+        targetId: o.key,
+        kind: "witness",
+        allowedProperties: [o.invariant],
+        summary: `${o.pair} (${o.boundary}/${o.stockBucket})`,
+        missingEvidence: o.missingEvidence,
+        obligation: o,
+      }));
+      const slotCandidateSpec = triageCandidates.map((c) => ({
+        targetId: c.targetId,
+        allowedProperties: [...c.allowedProperties],
+      }));
+      const itemId = computeItemId(
+        baseSha,
+        "witness",
+        ob.key,
+        `shift-wit-b${b}:${canonicalHash(slotCandidateSpec)}`,
+        CRUCIBLE_POLICY_HASH
+      );
+      const payload: ItemWorkflowPayload = {
+        itemId,
+        itemIdx: idx,
+        kind: "witness",
+        obligation: ob,
+        batchId,
+        triageCandidates,
+        witnessMode: "tirion_live",
+      };
+      seeds.push({
+        itemId,
+        idx,
+        kind: "witness",
+        targetKey: ob.key,
+        payload: payload as unknown as Record<string, unknown>,
+      });
+      idx += 1;
+    }
   }
 
   for (const slice of oracleSpecs) {
@@ -261,22 +469,52 @@ async function runJudgeOrShift(mode: "judge" | "shift", argv: readonly string[])
     queue = buildJudgeQueue(repoDir, baseSha, Number.isInteger(itemCount) ? itemCount : 3);
   } else {
     const maxMutationsRaw = parseArgValue(argv, "--max-mutations");
+    const maxWitnessesRaw = parseArgValue(argv, "--max-witnesses");
     const oracleSlicesRaw = parseArgValue(argv, "--oracle-slices");
     const streamsRaw = parseArgValue(argv, "--streams-per-slice");
     const maxItemsRaw = parseArgValue(argv, "--max-items") ?? parseArgValue(argv, "--items");
     const maxTirionRaw = parseArgValue(argv, "--max-tirion-patches");
-    maxTirionPatches = maxTirionRaw !== undefined ? Number.parseInt(maxTirionRaw, 10) : 24;
+    const explicitExclusionsArg = parseArgValue(argv, "--pilot-exclusions");
+    const defaultExclusionsPath = path.join(stateDir, "pilot-exclusions.json");
+    let excludeSiteIds: ReadonlySet<string> | undefined;
+    let excludeWitnessKeys: ReadonlySet<string> | undefined;
+    if (explicitExclusionsArg !== undefined) {
+      if (!fs.existsSync(path.resolve(explicitExclusionsArg))) {
+        throw new Error(`--pilot-exclusions file not found: ${explicitExclusionsArg}`);
+      }
+      const loaded = loadPilotExclusions(explicitExclusionsArg);
+      excludeSiteIds = loaded.excludeSiteIds;
+      excludeWitnessKeys = loaded.excludeWitnessKeys;
+    } else if (fs.existsSync(defaultExclusionsPath)) {
+      const loaded = loadPilotExclusions(defaultExclusionsPath);
+      excludeSiteIds = loaded.excludeSiteIds;
+      excludeWitnessKeys = loaded.excludeWitnessKeys;
+    }
+    // No fixed 24 cap: default undefined; per-site (1 patch/survived site) & per-key (1 input/witness key) caps apply.
+    maxTirionPatches = maxTirionRaw !== undefined ? Number.parseInt(maxTirionRaw, 10) : undefined;
     queue = buildShiftQueue(repoDir, baseSha, {
       maxMutations: maxMutationsRaw !== undefined ? Number.parseInt(maxMutationsRaw, 10) : undefined,
+      maxWitnesses: maxWitnessesRaw !== undefined ? Number.parseInt(maxWitnessesRaw, 10) : undefined,
       oracleSliceCount: oracleSlicesRaw !== undefined ? Number.parseInt(oracleSlicesRaw, 10) : undefined,
       streamsPerSlice: streamsRaw !== undefined ? Number.parseInt(streamsRaw, 10) : undefined,
       maxTotalItems: maxItemsRaw !== undefined ? Number.parseInt(maxItemsRaw, 10) : undefined,
+      excludeSiteIds,
+      excludeWitnessKeys,
     });
   }
 
   const initialInput = {
     mode,
     baseSha,
+    model: process.env.OMEGA_LOCAL_MODEL ?? "ns-coder",
+    policyHash: CRUCIBLE_POLICY_HASH,
+    limits: {
+      maxDiffLines: CRUCIBLE_POLICY.maxDiffLines,
+      maxPatchPerSite: 1,
+      maxInputPerWitnessKey: 1,
+      maxTirionPatches: maxTirionPatches ?? null,
+    },
+    manifestHash: computeQueueManifestHash(queue),
     itemIds: queue.map((q) => q.itemId),
   };
 
@@ -300,6 +538,24 @@ async function runJudgeOrShift(mode: "judge" | "shift", argv: readonly string[])
 
     const rehydrated = ledger.rehydrateRunProgress(runId);
     const confirmedKilledSiteIds = new Set<string>(rehydrated.confirmedKilledSiteIds);
+    const confirmedSurvivedSiteIds = new Set<string>(rehydrated.confirmedSurvivedSiteIds);
+    const crossKilledSiteIds = new Set<string>(rehydrated.crossKilledSiteIds);
+    const seenWitnessInputHashes = new Set<string>(rehydrated.seenWitnessInputHashes);
+    const knownSiteById = new Map<string, MutationSite>();
+    if (mode === "shift") {
+      for (const q of queue) {
+        if (q.kind === "mutation") {
+          const primarySite = q.payload.site as MutationSite | undefined;
+          if (primarySite) knownSiteById.set(primarySite.siteId, primarySite);
+          const triageCands = q.payload.triageCandidates as readonly TriageCandidate[] | undefined;
+          for (const c of triageCands ?? []) {
+            if (c.kind === "mutation" && c.site) {
+              knownSiteById.set(c.site.siteId, c.site);
+            }
+          }
+        }
+      }
+    }
     let tirionPatchAttempts = rehydrated.tirionPatchAttempts;
 
     process.stdout.write(`CRUCIBLE_PID=${process.pid} RUN_ID=${runId} MODE=${mode} EPOCH=${acquired.epoch} RESUMED=${acquired.resumed}\n`);
@@ -354,8 +610,23 @@ async function runJudgeOrShift(mode: "judge" | "shift", argv: readonly string[])
           useOllama: mode === "shift",
           useTirion: mode === "shift",
           priorKilledSiteIds: Array.from(confirmedKilledSiteIds),
+          survivedMutationSites:
+            mode === "shift"
+              ? Array.from(confirmedSurvivedSiteIds)
+                  .filter((id) => !confirmedKilledSiteIds.has(id) && !crossKilledSiteIds.has(id))
+                  .map((id) => knownSiteById.get(id))
+                  .filter((s): s is MutationSite => s !== undefined)
+              : undefined,
+          seenWitnessInputHashes,
           maxTirionPatches,
           onConfirmedKilledSite: (siteId) => confirmedKilledSiteIds.add(siteId),
+          onConfirmedSurvivedSite: (site) => {
+            knownSiteById.set(site.siteId, site);
+            confirmedSurvivedSiteIds.add(site.siteId);
+          },
+          onCrossKilledSites: (siteIds) => {
+            for (const sid of siteIds) crossKilledSiteIds.add(sid);
+          },
           getTirionPatchAttempts: () => tirionPatchAttempts,
           incrementTirionPatchAttempts: () => {
             tirionPatchAttempts += 1;
@@ -989,11 +1260,12 @@ async function runCalibration(argv: readonly string[]): Promise<void> {
     const oracleStats = percentiles(oracleTimings);
 
     const TARGET_P25_SEC = 25_740;
-    const uniqueMutations = discovered.sites.length; // 182 real discovered sites
-    const uniqueOmegaBatches = Math.ceil(uniqueMutations / 5); // 37 distinct 5-site batches
-    // Cap Tirion edits strictly to confirmed survived targets (scaled from observed survival rate on 182 sites, capped conservatively at 24)
+    const uniqueMutations = discovered.sites.length;
+    const uniqueOmegaBatches = Math.ceil(uniqueMutations / 5);
     const observedSurvivalRate = sample30.length > 0 ? survivedSample.length / sample30.length : 0.3;
-    const confirmedSurvivedCap = Math.min(24, Math.max(8, Math.floor(uniqueMutations * observedSurvivalRate * 0.4)));
+    // Honest per-site cap (1 patch/survived site) — no arbitrary 24 cap and no 1,839 oracle padding.
+    const estimatedSurvivedSites = Math.max(1, Math.floor(uniqueMutations * observedSurvivalRate));
+    const fixedOracleSlices = 60;
 
     const mutP25Sec = mutStats.p25Ms / 1000;
     const omegaP25Sec = omegaStats.p25Ms / 1000;
@@ -1003,10 +1275,8 @@ async function runCalibration(argv: readonly string[]): Promise<void> {
     const baseContributionSec =
       mutP25Sec * uniqueMutations +
       omegaP25Sec * uniqueOmegaBatches +
-      tirionCycleP25Sec * confirmedSurvivedCap;
-    const remainingForOracleSec = Math.max(0, TARGET_P25_SEC - baseContributionSec);
-    const uniqueOracleSlicesRequired = oracleP25Sec > 0 ? Math.ceil(remainingForOracleSec / oracleP25Sec) : 0;
-    const totalProjectedP25Sec = baseContributionSec + oracleP25Sec * uniqueOracleSlicesRequired;
+      tirionCycleP25Sec * estimatedSurvivedSites;
+    const totalProjectedP25Sec = baseContributionSec + oracleP25Sec * fixedOracleSlices;
 
     const calibrationSummary = {
       runId,
@@ -1039,13 +1309,14 @@ async function runCalibration(argv: readonly string[]): Promise<void> {
         uniqueOmegaBatches,
         omegaP25Sec: Number(omegaP25Sec.toFixed(3)),
         omegaProjectedSec: Number((omegaP25Sec * uniqueOmegaBatches).toFixed(1)),
-        confirmedSurvivedPatchCap: confirmedSurvivedCap,
+        estimatedSurvivedSites,
+        maxPatchesPerSurvivedSite: 1,
         tirionCycleP25Sec: Number(tirionCycleP25Sec.toFixed(3)),
-        tirionProjectedSec: Number((tirionCycleP25Sec * confirmedSurvivedCap).toFixed(1)),
-        uniqueOracleSlicesRequired,
+        tirionProjectedSec: Number((tirionCycleP25Sec * estimatedSurvivedSites).toFixed(1)),
+        fixedOracleSlices,
         oracleSliceStreamsEach: streamsPerSlice,
         oracleP25Sec: Number(oracleP25Sec.toFixed(3)),
-        oracleProjectedSec: Number((oracleP25Sec * uniqueOracleSlicesRequired).toFixed(1)),
+        oracleProjectedSec: Number((oracleP25Sec * fixedOracleSlices).toFixed(1)),
         totalProjectedP25Sec: Number(totalProjectedP25Sec.toFixed(1)),
         meets25740Floor: totalProjectedP25Sec >= TARGET_P25_SEC,
         zeroPaddingZeroRepeats: true,
@@ -1065,6 +1336,736 @@ async function runCalibration(argv: readonly string[]): Promise<void> {
   }
 }
 
+export interface CandidateCheckReceipt {
+  readonly receiptKind: "candidate_promotion_check";
+  readonly runId: string;
+  readonly itemId: string;
+  readonly status: "VERIFIED" | "PENDING_LOCAL" | "HOLD";
+  readonly promoted: boolean;
+  readonly baseSha: string | null;
+  readonly currentBaseSha: string | null;
+  readonly candidateBranch: string | null;
+  readonly candidateHeadSha: string | null;
+  readonly projectKey: string | null;
+  readonly analysisId: string | null;
+  readonly analyzedSha: string | null;
+  readonly gateStatus: string;
+  readonly measures: Record<string, unknown> | null;
+  readonly unreviewedHotspots: number;
+  readonly openIssuesCount: number;
+  readonly reasons: readonly string[];
+  readonly utc: string;
+  readonly receiptHash: string;
+}
+
+export async function checkCandidateFromLedger(params: {
+  readonly repoDir: string;
+  readonly runId: string;
+  readonly itemId: string;
+  readonly stateDir?: string;
+  readonly outPath?: string;
+  readonly sonarConfig?: SonarConfig | null;
+  readonly fetchImpl?: typeof fetch;
+}): Promise<{ readonly receipt: CandidateCheckReceipt; readonly receiptPath: string }> {
+  const { stateDir, dbPath } = resolveStateAndDb(params.runId, params.stateDir);
+  const receiptPath = params.outPath
+    ? path.resolve(params.outPath)
+    : path.join(stateDir, "receipts", `candidate-${params.runId}-${params.itemId.slice(0, 12)}.json`);
+  const utc = new Date().toISOString();
+
+  const emitReceipt = (
+    body: Omit<CandidateCheckReceipt, "receiptKind" | "utc" | "receiptHash">
+  ): { readonly receipt: CandidateCheckReceipt; readonly receiptPath: string } => {
+    const core = { receiptKind: "candidate_promotion_check" as const, ...body, utc };
+    const receipt: CandidateCheckReceipt = {
+      ...core,
+      receiptHash: canonicalHash(core),
+    };
+    fs.mkdirSync(path.dirname(receiptPath), { recursive: true });
+    const tmp = `${receiptPath}.tmp.${process.pid}.${Date.now()}`;
+    fs.writeFileSync(tmp, `${JSON.stringify(receipt, null, 2)}\n`, "utf8");
+    fs.renameSync(tmp, receiptPath);
+    return { receipt, receiptPath };
+  };
+
+  if (!fs.existsSync(dbPath)) {
+    return emitReceipt({
+      runId: params.runId,
+      itemId: params.itemId,
+      status: "HOLD",
+      promoted: false,
+      baseSha: null,
+      currentBaseSha: null,
+      candidateBranch: null,
+      candidateHeadSha: null,
+      projectKey: null,
+      analysisId: null,
+      analyzedSha: null,
+      gateStatus: "UNAVAILABLE",
+      measures: null,
+      unreviewedHotspots: 0,
+      openIssuesCount: 0,
+      reasons: [`Ledger database not found for runId "${params.runId}" (fail-closed).`],
+    });
+  }
+
+  const ledger = new CrucibleLedger(dbPath);
+  try {
+    const run = ledger.getRun(params.runId);
+    if (!run) {
+      return emitReceipt({
+        runId: params.runId,
+        itemId: params.itemId,
+        status: "HOLD",
+        promoted: false,
+        baseSha: null,
+        currentBaseSha: null,
+        candidateBranch: null,
+        candidateHeadSha: null,
+        projectKey: null,
+        analysisId: null,
+        analyzedSha: null,
+        gateStatus: "UNAVAILABLE",
+        measures: null,
+        unreviewedHotspots: 0,
+        openIssuesCount: 0,
+        reasons: [`Run "${params.runId}" not found in ledger.`],
+      });
+    }
+
+    const currentBaseSha = getRepoBaseSha(params.repoDir);
+    const item = ledger.getQueueItems(params.runId).find((q) => q.itemId === params.itemId);
+    if (!item) {
+      return emitReceipt({
+        runId: params.runId,
+        itemId: params.itemId,
+        status: "HOLD",
+        promoted: false,
+        baseSha: run.baseSha,
+        currentBaseSha,
+        candidateBranch: null,
+        candidateHeadSha: null,
+        projectKey: null,
+        analysisId: null,
+        analyzedSha: null,
+        gateStatus: "NONE",
+        measures: null,
+        unreviewedHotspots: 0,
+        openIssuesCount: 0,
+        reasons: [`Item "${params.itemId}" not found in queue for run "${params.runId}".`],
+      });
+    }
+
+    const outcome = item.outcomeJson ? (JSON.parse(item.outcomeJson) as Record<string, unknown>) : {};
+    const handover =
+      outcome.handover && typeof outcome.handover === "object"
+        ? (outcome.handover as Record<string, unknown>)
+        : {};
+    const candidateBranch =
+      typeof handover.candidateBranch === "string"
+        ? handover.candidateBranch
+        : typeof outcome.candidateBranch === "string"
+          ? outcome.candidateBranch
+          : null;
+    const candidateHeadSha =
+      typeof handover.candidateHeadSha === "string"
+        ? handover.candidateHeadSha
+        : typeof outcome.candidateHeadSha === "string"
+          ? outcome.candidateHeadSha
+          : null;
+    const verified = Boolean(handover.verified ?? outcome.verified);
+
+    if (!verified || !candidateHeadSha || candidateHeadSha === run.baseSha) {
+      return emitReceipt({
+        runId: params.runId,
+        itemId: params.itemId,
+        status: "HOLD",
+        promoted: false,
+        baseSha: run.baseSha,
+        currentBaseSha,
+        candidateBranch,
+        candidateHeadSha,
+        projectKey: null,
+        analysisId: null,
+        analyzedSha: null,
+        gateStatus: "NONE",
+        measures: null,
+        unreviewedHotspots: 0,
+        openIssuesCount: 0,
+        reasons: [
+          `Item "${params.itemId}" is not a locally verified code patch with distinct candidateHeadSha (verified=${String(verified)}, head=${String(candidateHeadSha ?? "null")}).`,
+        ],
+      });
+    }
+
+    const sonarConfig = params.sonarConfig !== undefined ? params.sonarConfig : readSonarConfigFromEnv();
+    const evalRes = await evaluateSonarPromotionGate({
+      config: sonarConfig,
+      baseSha: run.baseSha,
+      expectedHeadSha: candidateHeadSha,
+      currentBaseSha,
+      fetchImpl: params.fetchImpl,
+      nowUtc: utc,
+    });
+
+    const reasons: string[] = [...evalRes.reasons];
+    if (sonarConfig === null) {
+      return emitReceipt({
+        runId: params.runId,
+        itemId: params.itemId,
+        status: "PENDING_LOCAL",
+        promoted: false,
+        baseSha: run.baseSha,
+        currentBaseSha,
+        candidateBranch,
+        candidateHeadSha,
+        projectKey: null,
+        analysisId: null,
+        analyzedSha: null,
+        gateStatus: evalRes.binding.gateStatus,
+        measures: evalRes.measures as unknown as Record<string, unknown>,
+        unreviewedHotspots: evalRes.unreviewedHotspots,
+        openIssuesCount: evalRes.openIssuesCount,
+        reasons,
+      });
+    }
+
+    if (!validAnalysisId(evalRes.binding.analysisId)) {
+      reasons.push("Invalid or synthetic Sonar analysisId rejected by shared validAnalysisId.");
+    }
+    if (evalRes.binding.projectKey !== sonarConfig.projectKey) {
+      reasons.push(
+        `Sonar projectKey (${evalRes.binding.projectKey || "empty"}) does not match expected projectKey (${sonarConfig.projectKey}).`
+      );
+    }
+    if (evalRes.binding.analyzedSha !== candidateHeadSha) {
+      reasons.push(`Analyzed SHA (${evalRes.binding.analyzedSha ?? "null"}) does not match candidateHeadSha (${candidateHeadSha}).`);
+    }
+    if (currentBaseSha !== run.baseSha) {
+      reasons.push(`Current base HEAD (${currentBaseSha}) drifted from run baseSha (${run.baseSha}).`);
+    }
+
+    const promoted = evalRes.promoted && reasons.length === 0;
+    return emitReceipt({
+      runId: params.runId,
+      itemId: params.itemId,
+      status: promoted ? "VERIFIED" : "HOLD",
+      promoted,
+      baseSha: run.baseSha,
+      currentBaseSha,
+      candidateBranch,
+      candidateHeadSha,
+      projectKey: evalRes.binding.projectKey || null,
+      analysisId: evalRes.binding.analysisId,
+      analyzedSha: evalRes.binding.analyzedSha,
+      gateStatus: evalRes.binding.gateStatus,
+      measures: evalRes.measures as unknown as Record<string, unknown>,
+      unreviewedHotspots: evalRes.unreviewedHotspots,
+      openIssuesCount: evalRes.openIssuesCount,
+      reasons,
+    });
+  } finally {
+    ledger.close();
+  }
+}
+
+async function runCheckCandidate(argv: readonly string[]): Promise<void> {
+  const runId = parseArgValue(argv, "--run-id");
+  const itemId = parseArgValue(argv, "--item-id");
+  if (!runId || !itemId) {
+    throw new Error("Missing --run-id or --item-id. Usage: check-candidate --run-id <UUID> --item-id <ITEM_ID>");
+  }
+  const stateDirArg = parseArgValue(argv, "--state-dir");
+  const outArg = parseArgValue(argv, "--out");
+  const repoDir = process.cwd();
+  const { receipt } = await checkCandidateFromLedger({
+    repoDir,
+    runId,
+    itemId,
+    stateDir: stateDirArg,
+    outPath: outArg,
+  });
+  console.log(JSON.stringify(receipt, null, 2));
+  if (!receipt.promoted) {
+    process.exitCode = 1;
+  }
+}
+
+function runReplayWitness(argv: readonly string[]): void {
+  const runId = parseArgValue(argv, "--run-id");
+  const itemId = parseArgValue(argv, "--item-id");
+  if (!runId || !itemId) {
+    throw new Error("Missing --run-id or --item-id. Usage: replay-witness --run-id <UUID> --item-id <ITEM_ID>");
+  }
+  const repoDir = process.cwd();
+  const jsonlPath = path.join(repoDir, "runs", `${runId}.jsonl`);
+  const stateDirArg = parseArgValue(argv, "--state-dir");
+  const { dbPath } = resolveStateAndDb(runId, stateDirArg);
+  const baseSha = getRepoBaseSha(repoDir);
+
+  let obligation: WitnessObligation | null = null;
+  let scenario: WitnessScenarioJson | null = null;
+
+  if (fs.existsSync(dbPath)) {
+    const ledger = new CrucibleLedger(dbPath);
+    try {
+      const item = ledger.getQueueItems(runId).find((q) => q.itemId === itemId);
+      if (item) {
+        const p = JSON.parse(item.payloadJson) as ItemWorkflowPayload;
+        if (p.obligation) obligation = p.obligation;
+        const out = item.outcomeJson ? (JSON.parse(item.outcomeJson) as Record<string, unknown>) : {};
+        const handover = out.handover as Record<string, unknown> | undefined;
+        if (typeof handover?.witnessKey === "string" && p.triageCandidates) {
+          const matched = p.triageCandidates.find(
+            (c) => c.kind === "witness" && c.targetId === handover.witnessKey && c.obligation
+          );
+          if (matched?.obligation) obligation = matched.obligation;
+        }
+        if (handover?.minimalScenario) {
+          scenario = handover.minimalScenario as WitnessScenarioJson;
+        }
+      }
+    } finally {
+      ledger.close();
+    }
+  } else if (fs.existsSync(jsonlPath)) {
+    const lines = fs
+      .readFileSync(jsonlPath, "utf8")
+      .split(/\r?\n/)
+      .filter((l) => l.trim().length > 0);
+    for (const line of lines) {
+      const ev = JSON.parse(line) as { role?: string; phase?: string; itemId?: string; result?: Record<string, unknown> };
+      if (ev.role === "handover" && ev.phase === "DONE" && ev.itemId === itemId && ev.result?.handover) {
+        const h = ev.result.handover as Record<string, unknown>;
+        if (h.entryKind === "witness" && h.minimalScenario) {
+          scenario = h.minimalScenario as WitnessScenarioJson;
+          obligation = {
+            key: String(h.witnessKey ?? itemId),
+            baseSha,
+            pair: String(h.pair ?? ""),
+            boundary: (h.boundary as WitnessObligation["boundary"]) ?? "NONE",
+            stockBucket: (h.stockBucket as WitnessObligation["stockBucket"]) ?? "EXACT",
+            invariant: (h.invariant as WitnessObligation["invariant"]) ?? "conservation",
+            observedFields: Array.isArray(h.observedFields)
+              ? h.observedFields.filter((f): f is string => typeof f === "string")
+              : [],
+            label: String(h.targetKey ?? itemId),
+            missingEvidence: "",
+            seedScenario: scenario,
+          };
+        }
+      }
+    }
+  }
+
+  if (!obligation || !scenario) {
+    console.error(`Witness item "${itemId}" not found for run "${runId}".`);
+    process.exitCode = 1;
+    return;
+  }
+
+  const replayed = evaluateWitnessCandidate({
+    baseSha: obligation.baseSha || baseSha,
+    obligation,
+    candidateJson: scenario,
+  });
+  console.log(JSON.stringify(replayed, null, 2));
+  if (!replayed.valid) {
+    process.exitCode = 1;
+  }
+}
+
+export interface PilotABSummary {
+  readonly runId: string;
+  readonly baseSha: string;
+  readonly freeRamGbBeforePilot: number;
+  readonly verdict: "GO" | "FALLBACK" | "PILOT_DEFERRED_LOW_RAM";
+  readonly excludedPilotWitnessKeys: readonly string[];
+  readonly excludedPilotSiteIds: readonly string[];
+  readonly ruleBaseline: {
+    readonly totalCases: number;
+    readonly p25Ms: number;
+    readonly validJsonRate: number;
+    readonly verifiedNewWitnessKeys: number;
+    readonly addedMutationKills: number;
+  };
+  readonly aiArm: {
+    readonly executed: boolean;
+    readonly model: string;
+    readonly ctxSize: number;
+    readonly parallel: number;
+    readonly totalCases: number;
+    readonly p25Ms: number;
+    readonly validJsonRate: number;
+    readonly verifiedNewWitnessKeys: number;
+    readonly addedMutationKills: number;
+    readonly omegaTriageValidCount: number;
+  };
+  readonly reasons: readonly string[];
+}
+
+const VERIFIED_PILOT_SURVIVED_CACHE = new Map<string, readonly MutationSite[]>();
+
+function selectVerifiedSurvivedPilotSites(
+  repoDir: string,
+  baseSha: string,
+  tmpParentDir: string,
+  desiredCount = 2
+): readonly MutationSite[] {
+  const suiteHash = computeBaselineSuiteHash(repoDir);
+  const cacheKey = `${path.resolve(repoDir)}::${baseSha}::${suiteHash}::${desiredCount}`;
+  const cached = VERIFIED_PILOT_SURVIVED_CACHE.get(cacheKey);
+  if (cached !== undefined) {
+    return cached;
+  }
+
+  const compilerOptions = loadProjectCompilerOptions(repoDir);
+  const baselineTests = listDefaultBaselineTests(repoDir);
+  const { survivedJudgeSite, allSites: scheduleSites } = discoverRepresentativeJudgeSites(repoDir);
+  const candidateOrder: MutationSite[] = [
+    survivedJudgeSite,
+    ...scheduleSites.filter((s) => s.siteId !== survivedJudgeSite.siteId && s.line >= 60),
+    ...scheduleSites.filter((s) => s.siteId !== survivedJudgeSite.siteId && s.line < 60),
+  ];
+  const seenIds = new Set<string>(candidateOrder.map((s) => s.siteId));
+  const otherFiles = listDomainTargetFiles(repoDir).filter((f) => f !== "src/domain/schedule.ts");
+  if (otherFiles.length > 0) {
+    const extraDisc = discoverMutationSites(repoDir, otherFiles, compilerOptions, true);
+    for (const s of extraDisc.sites) {
+      if (!seenIds.has(s.siteId)) {
+        seenIds.add(s.siteId);
+        candidateOrder.push(s);
+      }
+    }
+  }
+
+  fs.mkdirSync(tmpParentDir, { recursive: true });
+  const tmpWork = fs.mkdtempSync(path.join(tmpParentDir, "crucible-pilot-surv-"));
+  try {
+    copyDistWithoutSourceMaps(path.join(repoDir, "dist"), path.join(tmpWork, "dist"));
+    fs.copyFileSync(path.join(repoDir, "package.json"), path.join(tmpWork, "package.json"));
+    const testJsPaths = baselineTests.map((rel) => path.join(tmpWork, "dist", rel.replace(/\.ts$/, ".js")));
+    const verifiedSurvived: MutationSite[] = [];
+    const checkerCache = new Map<string, ReturnType<typeof createOverlayTypeChecker>>();
+
+    for (const cand of candidateOrder) {
+      if (verifiedSurvived.length >= desiredCount) break;
+      let checker = checkerCache.get(cand.relPath);
+      if (checker === undefined) {
+        const prog = ts.createProgram([path.join(repoDir, cand.relPath)], compilerOptions);
+        checker = createOverlayTypeChecker(prog, compilerOptions);
+        checkerCache.set(cand.relPath, checker);
+      }
+      const res = evaluateSingleSiteInTemp(cand, checker, compilerOptions, tmpWork, testJsPaths, 20_000);
+      if (res.status === "survived") {
+        verifiedSurvived.push(cand);
+      }
+    }
+
+    if (verifiedSurvived.length < desiredCount) {
+      throw new Error(
+        `Pilot requires ${desiredCount} mutation sites verified to survive the full ${baselineTests.length}-file baseline suite, found ${verifiedSurvived.length}.`
+      );
+    }
+
+    VERIFIED_PILOT_SURVIVED_CACHE.set(cacheKey, verifiedSurvived);
+    return verifiedSurvived;
+  } finally {
+    fs.rmSync(tmpWork, { recursive: true, force: true });
+  }
+}
+
+export async function runFiveCasePilotAB(params: {
+  readonly repoDir: string;
+  readonly runId: string;
+  readonly tmpParentDir: string;
+  readonly stateDir?: string;
+  readonly pilotExclusionsPath?: string;
+  readonly minFreeRamGb?: number;
+  readonly allowLiveAi?: boolean;
+  readonly ollamaBaseUrl?: string;
+  readonly model?: string;
+}): Promise<PilotABSummary> {
+  const baseSha = getRepoBaseSha(params.repoDir);
+  const freeRamGb = Number((os.freemem() / (1024 * 1024 * 1024)).toFixed(2));
+  const minRam = params.minFreeRamGb ?? 7.5;
+  const model = params.model ?? process.env.OMEGA_LOCAL_MODEL ?? "ns-coder";
+
+  // Select 5 deterministic pilot targets: 3 witness obligations + 2 real survived mutation sites
+  const discWitness = enumerateReachableUntestedTransitions({
+    repoDir: params.repoDir,
+    baseSha,
+    tmpParentDir: params.tmpParentDir,
+    maxObligations: 3,
+  });
+  const pilotWitnesses = discWitness.obligations.slice(0, 3);
+
+  const pilotMutations = selectVerifiedSurvivedPilotSites(params.repoDir, baseSha, params.tmpParentDir, 2);
+
+  const excludedPilotWitnessKeys = pilotWitnesses.map((w) => w.key);
+  const excludedPilotSiteIds = pilotMutations.map((m) => m.siteId);
+
+  const persistExclusionsTarget =
+    params.pilotExclusionsPath ??
+    (params.stateDir ? path.join(path.resolve(params.stateDir), "pilot-exclusions.json") : undefined);
+  if (persistExclusionsTarget) {
+    savePilotExclusions(persistExclusionsTarget, {
+      runId: params.runId,
+      baseSha,
+      updatedUtc: new Date().toISOString(),
+      excludedPilotWitnessKeys,
+      excludedPilotSiteIds,
+    });
+  }
+
+  // Arm A: Fixed-order rule baseline (identical targets & cap)
+  const ruleTimings: number[] = [];
+  let ruleValidJson = 0;
+  let ruleVerifiedWitnessKeys = 0;
+  let ruleAddedKills = 0;
+  const ruleSeenInputs = new Set<string>();
+
+  for (const ob of pilotWitnesses) {
+    const t0 = performance.now();
+    const evalRes = evaluateWitnessCandidate({
+      baseSha,
+      obligation: ob,
+      candidateJson: ob.seedScenario,
+      seenInputHashes: ruleSeenInputs,
+    });
+    ruleTimings.push(Math.round(performance.now() - t0));
+    if (evalRes.status !== "REJECTED_SCHEMA") ruleValidJson += 1;
+    if (evalRes.valid) {
+      ruleSeenInputs.add(evalRes.inputHash);
+      ruleVerifiedWitnessKeys += 1;
+    }
+  }
+  for (const site of pilotMutations) {
+    const t0 = performance.now();
+    // Rule baseline attempts a generic minimal template test (no LLM synthesis)
+    const relPath = `test/pilot-rule-${site.siteId.slice(0, 8)}.test.ts`;
+    const ruleTest = [
+      'import { test } from "node:test";',
+      'import assert from "node:assert/strict";',
+      'import { initializeWarehouseState } from "../src/domain/engine.js";',
+      'import { evaluateWarehouseSchedule } from "../src/domain/schedule.js";',
+      `test("rule baseline ${site.siteId.slice(0, 6)}", () => {`,
+      '  const wh = initializeWarehouseState({ id: "WH-R", initialStock: 2, cutoffMinuteUtc: 600, safetyStock: 1 });',
+      "  const ev = evaluateWarehouseSchedule(wh, 599, [], null);",
+      '  assert.equal(ev.status, "ELIGIBLE");',
+      "});",
+      "",
+    ].join("\n");
+    const verdict = verifyCandidate(
+      params.repoDir,
+      params.tmpParentDir,
+      {
+        baseSha,
+        targetId: site.siteId,
+        purpose: "test_strengthening",
+        allowedPaths: [relPath],
+        maxDiffLines: 60,
+        mutationSite: site,
+      },
+      [{ type: "add", relPath, content: ruleTest }]
+    );
+    ruleTimings.push(Math.round(performance.now() - t0));
+    if (verdict.accepted) ruleAddedKills += 1;
+  }
+
+  const ruleP25 = percentiles(ruleTimings).p25Ms;
+  const ruleValidJsonRate = pilotWitnesses.length > 0 ? Number((ruleValidJson / pilotWitnesses.length).toFixed(4)) : 0;
+
+  // Check RAM floor BEFORE touching Ollama!
+  if (params.allowLiveAi === false || freeRamGb < minRam) {
+    return {
+      runId: params.runId,
+      baseSha,
+      freeRamGbBeforePilot: freeRamGb,
+      verdict: "PILOT_DEFERRED_LOW_RAM",
+      excludedPilotWitnessKeys,
+      excludedPilotSiteIds,
+      ruleBaseline: {
+        totalCases: pilotWitnesses.length + pilotMutations.length,
+        p25Ms: ruleP25,
+        validJsonRate: ruleValidJsonRate,
+        verifiedNewWitnessKeys: ruleVerifiedWitnessKeys,
+        addedMutationKills: ruleAddedKills,
+      },
+      aiArm: {
+        executed: false,
+        model,
+        ctxSize: 16_384,
+        parallel: 1,
+        totalCases: 0,
+        p25Ms: 0,
+        validJsonRate: 0,
+        verifiedNewWitnessKeys: 0,
+        addedMutationKills: 0,
+        omegaTriageValidCount: 0,
+      },
+      reasons: [
+        freeRamGb < minRam
+          ? `Free RAM ${freeRamGb.toFixed(2)} GB is below ${minRam.toFixed(1)} GB pilot floor; Ollama NOT started (PILOT_DEFERRED_LOW_RAM).`
+          : "Live AI arm skipped by caller option.",
+      ],
+    };
+  }
+
+  // Arm B: Live local 3B Vulkan ns-coder (16,384 ctx, parallel 1) via Omega submit_triage + Tirion
+  const aiTimings: number[] = [];
+  let aiValidJson = 0;
+  let aiVerifiedWitnessKeys = 0;
+  let aiAddedKills = 0;
+  let omegaTriageValidCount = 0;
+  const aiSeenInputs = new Set<string>();
+
+  for (let i = 0; i < pilotWitnesses.length; i += 1) {
+    const ob = pilotWitnesses[i];
+    const t0 = performance.now();
+    const triage = await dispatchOmegaTriage({
+      batchId: `pilot-wit-${i + 1}`,
+      candidates: [
+        {
+          targetId: ob.key,
+          kind: "witness",
+          allowedProperties: [ob.invariant, ...WITNESS_TRANSFORM_IDS.filter((t) => t !== ob.invariant)],
+          summary: `${ob.pair} (${ob.boundary}/${ob.stockBucket})`,
+          missingEvidence: ob.missingEvidence,
+          obligation: ob,
+        },
+      ],
+      repoDir: params.repoDir,
+      baseUrl: params.ollamaBaseUrl,
+      model,
+    });
+    if (triage.ok && triage.dispatchInput) {
+      omegaTriageValidCount += 1;
+      const tRes = await invokeTirionIsolated({
+        repoDir: params.repoDir,
+        baseSha,
+        tmpParentDir: params.tmpParentDir,
+        prompt: triage.dispatchInput.prompt,
+        preWriteFiles: [{ relPath: triage.dispatchInput.targetFile, content: triage.dispatchInput.stubContent }],
+        allowTools: ["apply_patch"],
+        tirionTimeoutSec: 240,
+        maxModelRequests: 3,
+      });
+      const normalizedTarget = triage.dispatchInput!.targetFile.replaceAll("\\", "/");
+      const jsonChange =
+        tRes.changes.length === 1 && tRes.changes[0].relPath.replaceAll("\\", "/") === normalizedTarget
+          ? tRes.changes[0]
+          : undefined;
+      if (tRes.ok && jsonChange?.content) {
+        try {
+          const parsed = JSON.parse(jsonChange.content);
+          const evRes = evaluateWitnessCandidate({
+            baseSha,
+            obligation: ob,
+            candidateJson: parsed,
+            seenInputHashes: aiSeenInputs,
+          });
+          if (evRes.status !== "REJECTED_SCHEMA") aiValidJson += 1;
+          if (evRes.valid) {
+            aiSeenInputs.add(evRes.inputHash);
+            aiVerifiedWitnessKeys += 1;
+          }
+        } catch {
+          // Invalid JSON from Tirion
+        }
+      }
+    }
+    aiTimings.push(Math.round(performance.now() - t0));
+  }
+
+  for (let i = 0; i < pilotMutations.length; i += 1) {
+    const site = pilotMutations[i];
+    const t0 = performance.now();
+    const triage = await dispatchOmegaTriage({
+      batchId: `pilot-mut-${i + 1}`,
+      candidates: [
+        {
+          targetId: site.siteId,
+          kind: "mutation",
+          allowedProperties: [`${site.kind}_boundary_kill`, `${site.kind}_invariant_kill`],
+          summary: `${site.kind} ${site.relPath}:${site.line} (${site.originalText} -> ${site.replacementText})`,
+          missingEvidence: `Survived baseline at ${site.relPath}:${site.line}`,
+          site,
+        },
+      ],
+      repoDir: params.repoDir,
+      baseUrl: params.ollamaBaseUrl,
+      model,
+    });
+    if (triage.ok && triage.dispatchInput) {
+      omegaTriageValidCount += 1;
+      const tRes = await invokeTirionIsolated({
+        repoDir: params.repoDir,
+        baseSha,
+        tmpParentDir: params.tmpParentDir,
+        prompt: triage.dispatchInput.prompt,
+        preWriteFiles: [{ relPath: triage.dispatchInput.targetFile, content: triage.dispatchInput.stubContent }],
+        allowTools: ["apply_patch"],
+        tirionTimeoutSec: 240,
+        maxModelRequests: 3,
+      });
+      if (tRes.ok && tRes.changes.length > 0) {
+        const verdict = verifyCandidate(
+          params.repoDir,
+          params.tmpParentDir,
+          {
+            baseSha,
+            targetId: site.siteId,
+            purpose: "test_strengthening",
+            allowedPaths: [triage.dispatchInput.targetFile],
+            maxDiffLines: 60,
+            mutationSite: site,
+          },
+          tRes.changes
+        );
+        if (verdict.accepted) aiAddedKills += 1;
+      }
+    }
+    aiTimings.push(Math.round(performance.now() - t0));
+  }
+
+  const aiP25 = percentiles(aiTimings).p25Ms;
+  const aiValidJsonRate = pilotWitnesses.length > 0 ? Number((aiValidJson / pilotWitnesses.length).toFixed(4)) : 0;
+  const aiImproved = aiVerifiedWitnessKeys > ruleVerifiedWitnessKeys || aiAddedKills > ruleAddedKills;
+  const verdict: "GO" | "FALLBACK" = aiImproved ? "GO" : "FALLBACK";
+
+  return {
+    runId: params.runId,
+    baseSha,
+    freeRamGbBeforePilot: freeRamGb,
+    verdict,
+    excludedPilotWitnessKeys,
+    excludedPilotSiteIds,
+    ruleBaseline: {
+      totalCases: pilotWitnesses.length + pilotMutations.length,
+      p25Ms: ruleP25,
+      validJsonRate: ruleValidJsonRate,
+      verifiedNewWitnessKeys: ruleVerifiedWitnessKeys,
+      addedMutationKills: ruleAddedKills,
+    },
+    aiArm: {
+      executed: true,
+      model,
+      ctxSize: 16_384,
+      parallel: 1,
+      totalCases: pilotWitnesses.length + pilotMutations.length,
+      p25Ms: aiP25,
+      validJsonRate: aiValidJsonRate,
+      verifiedNewWitnessKeys: aiVerifiedWitnessKeys,
+      addedMutationKills: aiAddedKills,
+      omegaTriageValidCount,
+    },
+    reasons: aiImproved
+      ? [`AI arm improved over fixed-order rule baseline (witnessKeys ${aiVerifiedWitnessKeys} vs ${ruleVerifiedWitnessKeys}, kills ${aiAddedKills} vs ${ruleAddedKills}).`]
+      : [`AI arm did not increase verified witness keys (${aiVerifiedWitnessKeys} vs ${ruleVerifiedWitnessKeys}) or added kills (${aiAddedKills} vs ${ruleAddedKills}); FALLBACK to rule baseline.`],
+  };
+}
+
 function runAudit(argv: readonly string[]): void {
   const runId = parseArgValue(argv, "--run-id");
   if (!runId) {
@@ -1078,7 +2079,8 @@ function runAudit(argv: readonly string[]): void {
   const ledger = new CrucibleLedger(dbPath);
   try {
     const report = ledger.auditRun(runId, repoDir, jsonlPath);
-    console.log(JSON.stringify(report, null, 2));
+    const shiftEligibility = ledger.evaluateShiftEligibility(runId, repoDir, jsonlPath);
+    console.log(JSON.stringify({ ...report, shiftEligibility }, null, 2));
     if (!report.passed) {
       process.exitCode = 1;
     }
@@ -1135,8 +2137,28 @@ async function main(): Promise<void> {
     runAudit(rest);
   } else if (cmd === "report") {
     runReport(rest);
+  } else if (cmd === "check-candidate") {
+    await runCheckCandidate(rest);
+  } else if (cmd === "replay-witness") {
+    runReplayWitness(rest);
+  } else if (cmd === "pilot") {
+    const runId = parseArgValue(rest, "--run-id") ?? `pilot-${Date.now()}`;
+    const stateDirArg = parseArgValue(rest, "--state-dir");
+    const stateDir = stateDirArg ? path.resolve(stateDirArg) : resolveDefaultStateDir();
+    const exclusionsPath = parseArgValue(rest, "--pilot-exclusions") ?? path.join(stateDir, "pilot-exclusions.json");
+    const summary = await runFiveCasePilotAB({
+      repoDir: process.cwd(),
+      runId,
+      tmpParentDir: resolveDefaultTmpDir(),
+      stateDir,
+      pilotExclusionsPath: exclusionsPath,
+      allowLiveAi: !rest.includes("--offline-only"),
+    });
+    console.log(JSON.stringify(summary, null, 2));
   } else {
-    throw new Error(`Unknown command "${cmd ?? ""}". Expected one of: judge, shift, calibrate, audit, report`);
+    throw new Error(
+      `Unknown command "${cmd ?? ""}". Expected one of: judge, shift, calibrate, audit, report, check-candidate, replay-witness, pilot`
+    );
   }
 }
 
