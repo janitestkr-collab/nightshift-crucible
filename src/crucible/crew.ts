@@ -594,11 +594,13 @@ export function buildTirionWitnessPromptAndStub(
   )}\n`;
   const stubHash = createHash("sha256").update(stubContent, "utf8").digest("hex");
   const prompt = [
-    `Edit ${targetFile} (expected_sha256 "${stubHash}") using apply_patch search_replace ONLY (no code execution).`,
-    `Write ONE valid JSON object with ONLY keys {"warehouses", "holidays", "events", "transformId"} (NO expected output field).`,
-    `Bounds: 1-2 warehouses (initialStock 1-2), <=2 holidays, 1-4 events (quantity 1-2), boundaries at -1/exact/+1, transformId MUST be "${propertyId}".`,
+    `You MUST call the apply_patch tool (kind "search_replace") on ${targetFile} with expected_sha256 "${stubHash}". Do NOT only print JSON in chat; nothing is saved unless apply_patch runs.`,
+    `Replace the line containing the "events" array (or the exact full file below) with ONE valid JSON object having ONLY keys {"warehouses", "holidays", "events", "transformId"} (NO expected output field).`,
+    `Schema: warehouse={"id":"WH-A","initialStock":1..2,"cutoffMinuteUtc":600}; holiday=[] or [{"id":"H1","startMinuteUtc":590,"endMinuteUtc":610,"warehouseIds":["WH-A"]}]; event={"eventId":"e1","kind":"ALLOCATE"|"RESERVE"|"CONFIRM_RESERVATION"|"RELEASE_RESERVATION"|"CANCEL"|"RESTOCK"|"EXPIRE_RESERVATIONS","orderId":"O1","quantity":1..2,"eventMinuteUtc":599|600|601} (add "reservationId":"R1","ttlMinutes":10 for RESERVE; "reservationId":"R1" for CONFIRM/RELEASE).`,
+    `Bounds: 1-2 warehouses, <=2 holidays, 1-4 events, transformId MUST stay "${propertyId}"${propertyId === "warehouse_reversal" ? " (requires 2 warehouses)" : ""}.`,
     `Target untested transition: ${obligation.pair} (boundary=${obligation.boundary}, stockBucket=${obligation.stockBucket}, fields=${obligation.observedFields.join(",")}).`,
     `Missing evidence: ${obligation.missingEvidence}`,
+    `Exact current file content of ${targetFile} (copy verbatim into search):\n${stubContent}`,
   ].join("\n");
   return { stubContent, prompt };
 }
@@ -1655,29 +1657,40 @@ function buildTirionShiftPromptAndStub(
   const relImport = `../${site.relPath.replace(/\.ts$/, ".js")}`;
   const srcText = fs.readFileSync(path.join(repoDir, site.relPath), "utf8");
   const lines = srcText.split(/\r?\n/);
-  const startLine = Math.max(1, site.line - 6);
+  let startLine = Math.max(1, site.line - 12);
+  for (let ln = site.line; ln >= Math.max(1, site.line - 60); ln -= 1) {
+    if (/^export\s+(?:async\s+)?(?:function|class)\s+/.test(lines[ln - 1] ?? "")) {
+      startLine = ln;
+      break;
+    }
+  }
   const endLine = Math.min(lines.length, site.line + 6);
   const snippet = lines
     .slice(startLine - 1, endLine)
     .map((l, idx) => `${startLine + idx}: ${l}`)
+    .slice(0, 32)
     .join("\n");
 
+  const marker = "// __CRUCIBLE_TEST_BODY__";
   const stubContent = [
     'import { test } from "node:test";',
     'import assert from "node:assert/strict";',
     `import * as targetModule from "${relImport}";`,
     "",
-    `// TODO: replace with focused boundary test (${propertyId}) killing ${site.kind} at ${site.relPath}:${site.line}`,
+    marker,
     "",
   ].join("\n");
   const stubHash = createHash("sha256").update(stubContent, "utf8").digest("hex");
   const propertyGuidance = propertyId.endsWith("_invariant_kill")
-    ? `Property focus: ${propertyId}. Write an invariant-checking node:test (<=60 lines) using assert from node:assert/strict that checks a relational or multi-point domain invariant across multiple sample inputs (e.g., a loop over distinct inputs or >=2 test cases) against targetModule (${site.relPath}) that passes on the clean base and fails with AssertionError if line ${site.line} mutates ${JSON.stringify(site.originalText)} -> ${JSON.stringify(site.replacementText)} (${site.kind}).`
-    : `Property focus: ${propertyId}. Replace the TODO comment with a concise isolated node:test test (<=60 lines) using assert from node:assert/strict against targetModule (${site.relPath}) that passes on the clean base and fails with AssertionError if line ${site.line} mutates ${JSON.stringify(site.originalText)} -> ${JSON.stringify(site.replacementText)} (${site.kind}).`;
+    ? `Property focus: ${propertyId}. Write one TypeScript node:test (<=40 lines) with a loop over >=2 distinct inputs and a relational/arithmetic assertion on the targetModule return value inside the loop (plus >=2 assertions total). It must pass on the clean base and fail with AssertionError if line ${site.line} mutates ${JSON.stringify(site.originalText)} -> ${JSON.stringify(site.replacementText)} (${site.kind}).`
+    : `Property focus: ${propertyId}. Write one focused TypeScript node:test (<=40 lines) calling targetModule.<fn>(...) using assert.equal/assert.deepEqual. It must pass on the clean base and fail with AssertionError if line ${site.line} mutates ${JSON.stringify(site.originalText)} -> ${JSON.stringify(site.replacementText)} (${site.kind}).`;
   const prompt = [
-    `Edit ${targetFile} (expected_sha256 "${stubHash}") using apply_patch search_replace.`,
+    `Call apply_patch (kind "search_replace") on ${targetFile} with expected_sha256 "${stubHash}".`,
+    `Set search to the EXACT single line: ${marker}`,
+    `Set replace to a valid test("...", () => { ... }); block (do NOT repeat imports; call functions via targetModule.<name>; use complete TypeScript object literals matching the parameter types; no .skip, no as any, no empty catch).`,
     propertyGuidance,
-    `Relevant source context (${site.relPath}:${startLine}-${endLine}):\n${snippet}`,
+    `Exact current file content of ${targetFile}:\n${stubContent}`,
+    `Source context (${site.relPath}:${startLine}-${endLine}):\n${snippet}`,
   ].join("\n");
   return { stubContent, prompt };
 }
