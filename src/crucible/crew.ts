@@ -466,16 +466,27 @@ export async function invokeTirionIsolated(opts: TirionInvocationOptions): Promi
       };
     }
 
-    // Collect modified and untracked files from isolated worktree
-    const statusRes = spawnSync("git", ["-C", wtDir, "status", "--porcelain"], { encoding: "utf8", windowsHide: true });
+    // Collect modified and untracked files from isolated worktree (-uall -z expands untracked subdirs and avoids quoting)
+    const statusRes = spawnSync("git", ["-C", wtDir, "status", "--porcelain=v1", "-uall", "-z"], { encoding: "utf8", windowsHide: true });
     const diffRes = spawnSync("git", ["-C", wtDir, "diff"], { encoding: "utf8", windowsHide: true });
     const changes: CandidateChange[] = [];
-    for (const rawLine of (statusRes.stdout ?? "").split(/\r?\n/)) {
-      if (rawLine.trim().length === 0) continue;
+    const statusEntries = (statusRes.stdout ?? "").split("\0");
+    for (let i = 0; i < statusEntries.length; i += 1) {
+      const rawLine = statusEntries[i];
+      if (rawLine.length < 4) continue;
       const xy = rawLine.slice(0, 2);
-      const rel = rawLine.slice(3).trim().replaceAll("\\", "/");
+      if (xy[0] === "R" || xy[0] === "C") {
+        i += 1; // Skip original source path emitted by -z for renames/copies
+      }
+      const rel = rawLine.slice(3).replaceAll("\\", "/");
       const fullPath = path.join(wtDir, rel);
-      if (!fs.existsSync(fullPath)) continue;
+      let stat: fs.Stats;
+      try {
+        stat = fs.lstatSync(fullPath);
+      } catch {
+        continue;
+      }
+      if (!stat.isFile()) continue;
       const content = fs.readFileSync(fullPath, "utf8");
       if (preWrittenRelPaths.has(rel)) {
         const preContent = opts.preWriteFiles?.find((f) => f.relPath.replaceAll("\\", "/") === rel)?.content ?? "";
