@@ -819,12 +819,12 @@
       <div class="featured-body">
         <div class="featured-top">
           <div class="featured-copy">
-            <p class="featured-headline">Held candidate fa4df284c03a6e83 at verify stage</p>
+            <p class="featured-headline">Held candidate 7ae98b8369533679 at verify stage</p>
             <p class="featured-why">Anti-Cheat Verifier rejected at KILL_PROOF: New test failed to kill mutant 7ae98b8369533679 (passed on mutated overlay).</p>
             
           </div>
           <div class="featured-actions">
-            <button type="button" class="btn-outline btn-copy" data-copy="node dist/src/crucible/runner.js audit --run-id shift-20261218-865dd7b5">Copy repro command</button>
+            <button type="button" class="btn-outline btn-copy" data-copy="node dist/src/crucible/runner.js audit --run-id shift-20261218-865dd7b5 --state-dir &lt;local-state-dir&gt;">Copy ledger audit command</button>
           </div>
         </div>
         <details class="row-details">
@@ -833,7 +833,8 @@
             <span>Gate: <code>HOLD_REJECTED</code></span>
             
             <span>JSONL seq: <code>#1750</code></span>
-            <span>Repro: <code>node dist/src/crucible/runner.js audit --run-id shift-20261218-865dd7b5</code></span>
+            <span>Ledger audit (not individual replay): <code>node dist/src/crucible/runner.js audit --run-id shift-20261218-865dd7b5 --state-dir &lt;local-state-dir&gt;</code></span>
+            <span>Note: Full ledger audit requires the private gitignored SQLite DB and <code>HEAD === dc1c23b</code> (on a fresh clone without the DB, inspect <code>runs/shift-20261218-865dd7b5.jsonl</code> seq #1750).</span>
             <span>Reason: Anti-Cheat Verifier rejected at KILL_PROOF: New test failed to kill mutant 7ae98b8369533679 (passed on mutated overlay).</span>
             <span>Trace: <code>Recorded at 22:22:08 UTC (seq 1750)</code></span>
             
@@ -4527,7 +4528,7 @@
           <article class="autopsy-item">
             <div class="autopsy-item__meta">
               <time class="mono-time">20:44:33 UTC</time>
-              <span class="autopsy-stage" title="2d779d258e0e54bc6c6c27267d452c7deca2b5ed2658eca05d4376b16015e320">patch · 2d779d258e0e54bc</span>
+              <span class="autopsy-stage" title="7b4062dea0690498aab47aa6c30e1859fe8ff62a6d3c17c4872db4be6f59e0c1">patch · 7b4062dea0690498</span>
             </div>
             <p class="autopsy-item__reason">Tirion exited 0 with no file changes.</p>
           </article>
@@ -4562,7 +4563,7 @@
           <article class="autopsy-item">
             <div class="autopsy-item__meta">
               <time class="mono-time">20:52:04 UTC</time>
-              <span class="autopsy-stage" title="2924a894d1294127">patch · 2924a894d1294127</span>
+              <span class="autopsy-stage" title="a72bec48216c89e0">patch · a72bec48216c89e0</span>
             </div>
             <p class="autopsy-item__reason">Tirion apply_patch failed: search text was not found (sess_74ab4527bfe1b539)</p>
           </article>
@@ -4590,7 +4591,7 @@
           <article class="autopsy-item">
             <div class="autopsy-item__meta">
               <time class="mono-time">20:57:25 UTC</time>
-              <span class="autopsy-stage" title="7f3d5cb7ab4db605">patch · 7f3d5cb7ab4db605</span>
+              <span class="autopsy-stage" title="9dc3b89177787d5f">patch · 9dc3b89177787d5f</span>
             </div>
             <p class="autopsy-item__reason">Tirion apply_patch failed: search text was not found (sess_766ea6b043631128)</p>
           </article>
@@ -4611,7 +4612,7 @@
           <article class="autopsy-item">
             <div class="autopsy-item__meta">
               <time class="mono-time">21:01:12 UTC</time>
-              <span class="autopsy-stage" title="07eff5d87007304ea702bfba3623f778ebe81e874fd8873d05737beddec1f62a">patch · 07eff5d87007304e</span>
+              <span class="autopsy-stage" title="bf7bdf27253114957b2f99619886b4691e7d0d5671889b5395c163ed7a2a15cd">patch · bf7bdf2725311495</span>
             </div>
             <p class="autopsy-item__reason">Tirion exited 0 with no file changes.</p>
           </article>
@@ -4646,7 +4647,7 @@
           <article class="autopsy-item">
             <div class="autopsy-item__meta">
               <time class="mono-time">21:08:05 UTC</time>
-              <span class="autopsy-stage" title="82bb4397fe531d70">patch · 82bb4397fe531d70</span>
+              <span class="autopsy-stage" title="8b0c761efde68a9f">patch · 8b0c761efde68a9f</span>
             </div>
             <p class="autopsy-item__reason">Tirion apply_patch failed: search text was not found (sess_fb75a69bfc185075)</p>
           </article>
@@ -4660,7 +4661,7 @@
           <article class="autopsy-item">
             <div class="autopsy-item__meta">
               <time class="mono-time">21:10:42 UTC</time>
-              <span class="autopsy-stage" title="382a8e70df319a98">patch · 382a8e70df319a98</span>
+              <span class="autopsy-stage" title="d86bc2c44278eb22">patch · d86bc2c44278eb22</span>
             </div>
             <p class="autopsy-item__reason">Tirion apply_patch failed: search text was not found (sess_77c130061fa42b23)</p>
           </article>
@@ -4688,7 +4689,7 @@
           <article class="autopsy-item">
             <div class="autopsy-item__meta">
               <time class="mono-time">21:15:49 UTC</time>
-              <span class="autopsy-stage" title="ddd0d0829a4f1d80">patch · ddd0d0829a4f1d80</span>
+              <span class="autopsy-stage" title="b53067de36741b5d">patch · b53067de36741b5d</span>
             </div>
             <p class="autopsy-item__reason">Tirion apply_patch failed: search text was not found (sess_88aa2c565e2ef09f)</p>
           </article>
@@ -4709,14 +4710,14 @@
           <article class="autopsy-item">
             <div class="autopsy-item__meta">
               <time class="mono-time">21:19:34 UTC</time>
-              <span class="autopsy-stage" title="79639b428c07fd07464ca1f6b1be5d986aa4df98f945318999e03242650921fb">patch · 79639b428c07fd07</span>
+              <span class="autopsy-stage" title="ed2efefc3b88ef75d308c8bdba7bb78d0b798ac074a6a51433f0b548a2867ea2">patch · ed2efefc3b88ef75</span>
             </div>
             <p class="autopsy-item__reason">Tirion exited 0 with no file changes.</p>
           </article>
           <article class="autopsy-item">
             <div class="autopsy-item__meta">
               <time class="mono-time">21:21:01 UTC</time>
-              <span class="autopsy-stage" title="28e0f30392afafb5">patch · 28e0f30392afafb5</span>
+              <span class="autopsy-stage" title="48eb88768e47d38d">patch · 48eb88768e47d38d</span>
             </div>
             <p class="autopsy-item__reason">Tirion apply_patch failed: search text was not found (sess_44ee02b36c9b9bf0)</p>
           </article>
@@ -4744,7 +4745,7 @@
           <article class="autopsy-item">
             <div class="autopsy-item__meta">
               <time class="mono-time">21:26:29 UTC</time>
-              <span class="autopsy-stage" title="9e1a606e944bf686">patch · 9e1a606e944bf686</span>
+              <span class="autopsy-stage" title="489ffd823185654d">patch · 489ffd823185654d</span>
             </div>
             <p class="autopsy-item__reason">Tirion apply_patch failed: search text was not found (sess_f8208e54c84d7976)</p>
           </article>
@@ -4786,7 +4787,7 @@
           <article class="autopsy-item">
             <div class="autopsy-item__meta">
               <time class="mono-time">21:35:04 UTC</time>
-              <span class="autopsy-stage" title="51b02748d2e64229">patch · 51b02748d2e64229</span>
+              <span class="autopsy-stage" title="baf3899b8b8713ee">patch · baf3899b8b8713ee</span>
             </div>
             <p class="autopsy-item__reason">Tirion apply_patch failed: search text was not found (sess_1996bcbfbad0914a)</p>
           </article>
@@ -4814,7 +4815,7 @@
           <article class="autopsy-item">
             <div class="autopsy-item__meta">
               <time class="mono-time">21:39:59 UTC</time>
-              <span class="autopsy-stage" title="46d51301571960c9">patch · 46d51301571960c9</span>
+              <span class="autopsy-stage" title="1a2fd03d183b9013">patch · 1a2fd03d183b9013</span>
             </div>
             <p class="autopsy-item__reason">Tirion apply_patch failed: search text was not found (sess_1d13e54646e1d383)</p>
           </article>
@@ -4828,35 +4829,35 @@
           <article class="autopsy-item">
             <div class="autopsy-item__meta">
               <time class="mono-time">21:43:37 UTC</time>
-              <span class="autopsy-stage" title="09be70e02e91c48b">patch · 09be70e02e91c48b</span>
+              <span class="autopsy-stage" title="ae0025746f8ea185">patch · ae0025746f8ea185</span>
             </div>
             <p class="autopsy-item__reason">Tirion apply_patch failed: search text was not found (sess_3953724c4eadef96)</p>
           </article>
           <article class="autopsy-item">
             <div class="autopsy-item__meta">
               <time class="mono-time">21:45:00 UTC</time>
-              <span class="autopsy-stage" title="4078700273d4c994">patch · 4078700273d4c994</span>
+              <span class="autopsy-stage" title="40927c77524d717b">patch · 40927c77524d717b</span>
             </div>
             <p class="autopsy-item__reason">Tirion apply_patch failed: search text was not found (sess_3d549e5e15423230)</p>
           </article>
           <article class="autopsy-item">
             <div class="autopsy-item__meta">
               <time class="mono-time">21:46:55 UTC</time>
-              <span class="autopsy-stage" title="f97a9163f5d620e9">verify · f97a9163f5d620e9</span>
+              <span class="autopsy-stage" title="8d9ed27a68aebf39">verify · 8d9ed27a68aebf39</span>
             </div>
             <p class="autopsy-item__reason">Anti-Cheat Verifier rejected at FIX_INTEGRITY: TypeScript compile failed: Cannot find name &#39;isWarehouseBalanced&#39;.</p>
           </article>
           <article class="autopsy-item">
             <div class="autopsy-item__meta">
               <time class="mono-time">21:48:39 UTC</time>
-              <span class="autopsy-stage" title="3a948c4d0f0a1a03">verify · 3a948c4d0f0a1a03</span>
+              <span class="autopsy-stage" title="db9014da74748373">verify · db9014da74748373</span>
             </div>
             <p class="autopsy-item__reason">Anti-Cheat Verifier rejected at FIX_INTEGRITY: TypeScript compile failed: Cannot find name &#39;WarehouseBalance&#39;. | Cannot find name &#39;isWarehouseBalanced&#39;.</p>
           </article>
           <article class="autopsy-item">
             <div class="autopsy-item__meta">
               <time class="mono-time">21:50:17 UTC</time>
-              <span class="autopsy-stage" title="cdd33773a10db7ef">patch · cdd33773a10db7ef</span>
+              <span class="autopsy-stage" title="73a754f420fbb8e2">patch · 73a754f420fbb8e2</span>
             </div>
             <p class="autopsy-item__reason">Tirion apply_patch failed: search text was not found (sess_f57bab424239b4c2)</p>
           </article>
@@ -4905,7 +4906,7 @@
           <article class="autopsy-item">
             <div class="autopsy-item__meta">
               <time class="mono-time">22:00:22 UTC</time>
-              <span class="autopsy-stage" title="ecfe09f627313525">patch · ecfe09f627313525</span>
+              <span class="autopsy-stage" title="c8fa1080caf9aa73">patch · c8fa1080caf9aa73</span>
             </div>
             <p class="autopsy-item__reason">Tirion apply_patch failed: search text was not found (sess_3a8d80f19c6daca7)</p>
           </article>
@@ -4926,14 +4927,14 @@
           <article class="autopsy-item">
             <div class="autopsy-item__meta">
               <time class="mono-time">22:03:23 UTC</time>
-              <span class="autopsy-stage" title="e9f656e79c35813a">patch · e9f656e79c35813a</span>
+              <span class="autopsy-stage" title="fc7ec5904ec0e5ca">patch · fc7ec5904ec0e5ca</span>
             </div>
             <p class="autopsy-item__reason">Tirion exited 0 with no file changes.</p>
           </article>
           <article class="autopsy-item">
             <div class="autopsy-item__meta">
               <time class="mono-time">22:05:29 UTC</time>
-              <span class="autopsy-stage" title="5f9f8531fe10ce48">patch · 5f9f8531fe10ce48</span>
+              <span class="autopsy-stage" title="09642025e8d30529">patch · 09642025e8d30529</span>
             </div>
             <p class="autopsy-item__reason">Tirion exited 1 (sess_44d1efc65569ba76): tirion: Offline mode is active (TIRION_OFFLINE=1): only loopback model-runtime connections are permitted; external providers, catalogs, telemetry, updates, web,</p>
           </article>
@@ -4982,7 +4983,7 @@
           <article class="autopsy-item">
             <div class="autopsy-item__meta">
               <time class="mono-time">22:16:51 UTC</time>
-              <span class="autopsy-stage" title="d5d697be9c0e0588">patch · d5d697be9c0e0588</span>
+              <span class="autopsy-stage" title="1427bd4753670ea4">patch · 1427bd4753670ea4</span>
             </div>
             <p class="autopsy-item__reason">Tirion apply_patch failed: search text was not found (sess_3c9537eb10ae1833)</p>
           </article>
@@ -4996,7 +4997,7 @@
           <article class="autopsy-item">
             <div class="autopsy-item__meta">
               <time class="mono-time">22:22:08 UTC</time>
-              <span class="autopsy-stage" title="fa4df284c03a6e83">verify · fa4df284c03a6e83</span>
+              <span class="autopsy-stage" title="7ae98b8369533679">verify · 7ae98b8369533679</span>
             </div>
             <p class="autopsy-item__reason">Anti-Cheat Verifier rejected at KILL_PROOF: New test failed to kill mutant 7ae98b8369533679 (passed on mutated overlay).</p>
           </article>
@@ -5010,14 +5011,14 @@
           <article class="autopsy-item">
             <div class="autopsy-item__meta">
               <time class="mono-time">22:27:47 UTC</time>
-              <span class="autopsy-stage" title="874af7742158e492">patch · 874af7742158e492</span>
+              <span class="autopsy-stage" title="8bc002ae513deb74">patch · 8bc002ae513deb74</span>
             </div>
             <p class="autopsy-item__reason">Tirion apply_patch failed: search text was not found (sess_0e13b6e541ba5cb0)</p>
           </article>
           <article class="autopsy-item">
             <div class="autopsy-item__meta">
               <time class="mono-time">22:29:30 UTC</time>
-              <span class="autopsy-stage" title="428d638bf41ef4d3">patch · 428d638bf41ef4d3</span>
+              <span class="autopsy-stage" title="ee347102c882e950">patch · ee347102c882e950</span>
             </div>
             <p class="autopsy-item__reason">Tirion apply_patch failed: search text was not found (sess_88cfaa3796b4c00d)</p>
           </article>

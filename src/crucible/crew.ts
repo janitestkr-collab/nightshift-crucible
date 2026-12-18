@@ -585,36 +585,32 @@ export function buildTirionWitnessPromptAndStub(
   const marker = "__WITNESS_BODY__";
   const stubContent = `${marker}\n`;
   const stubHash = createHash("sha256").update(stubContent, "utf8").digest("hex");
-  const [rawPrev = "", rawNext = ""] = obligation.pair.split("->");
-  const prevKind = rawPrev.split(":")[0] || "RESERVE";
-  const nextKind = rawNext.split(":")[0] || "CONFIRM_RESERVATION";
-  const targetMinute = obligation.boundary === "BEFORE" ? 599 : obligation.boundary === "AFTER" ? 601 : 600;
-  const targetWh =
-    propertyId === "warehouse_reversal"
-      ? [
-          { id: "WH-A", initialStock: 1, cutoffMinuteUtc: 600 },
-          { id: "WH-B", initialStock: 1, cutoffMinuteUtc: 600 },
-        ]
-      : [{ id: "WH-A", initialStock: 1, cutoffMinuteUtc: 600 }];
-  const sampleObj = {
-    warehouses: targetWh,
-    holidays: [],
-    events: [
-      { eventId: "e1", kind: prevKind, orderId: "O1", quantity: 1, eventMinuteUtc: 595 },
-      { eventId: "e2", kind: nextKind, orderId: "O1", quantity: 1, eventMinuteUtc: targetMinute },
-    ],
-    transformId: propertyId,
-  };
-  const exampleReplace = JSON.stringify(JSON.stringify(sampleObj));
+  const targetMinuteHint =
+    obligation.boundary === "BEFORE"
+      ? "strictly before cutoff/expiry"
+      : obligation.boundary === "AFTER"
+        ? "strictly after cutoff/expiry"
+        : obligation.boundary === "EXACT"
+          ? "equal to cutoff/expiry"
+          : "no cutoff/expiry boundary";
+  const shapeExample = `"{\\"warehouses\\":[{\\"id\\":\\"WH-A\\",\\"initialStock\\":<1|2>,\\"cutoffMinuteUtc\\":<int>}],\\"holidays\\":[],\\"events\\":[<1..4 event objects>],\\"transformId\\":\\"${propertyId}\\"}"`;
   const prompt = [
-    `Edit ${targetFile} (expected_sha256 "${stubHash}") using apply_patch (kind "search_replace") to change ${marker} to a JSON-encoded string.`,
-    `CRITICAL: Both "search" and "replace" in apply_patch MUST be JSON STRINGS (inner quotes escaped as \\"). NEVER pass a raw JSON object/map for "search" or "replace". Do NOT reply without calling apply_patch.`,
-    `Decoded JSON must have ONLY keys {"warehouses","holidays","events","transformId"} (NO expected output).`,
-    `Target untested transition: ${obligation.pair} (boundary=${obligation.boundary} -> minute ${targetMinute}, stockBucket=${obligation.stockBucket}, fields=${obligation.observedFields.join(",")}).`,
-    `Build 1-4 events in order to produce ${rawPrev} then ${rawNext} (add prerequisite setup events first if needed: e.g. RESERVE before RELEASE/CONFIRM, ALLOCATE before CANCEL, CANCEL with damaged/restockImmediately:false before RESTOCK; include "reservationId":"RES1","ttlMinutes":10 for RESERVE and "reservationId":"RES1" for CONFIRM_RESERVATION/RELEASE_RESERVATION; set warehouse "initialStock" 1..2 and "cutoffMinuteUtc":600; include holidays if needed).`,
-    `Escaped-string format template (adjust prerequisite events, quantities, minutes, and required fields to reach ${obligation.pair}): ${exampleReplace}`,
-    `Bounds: 1-2 warehouses (initialStock 1..2), <=2 holidays, 1-4 events (quantity 1..2), transformId MUST be "${propertyId}".`,
-    `Call apply_patch ONCE. After it succeeds, stop and reply "Done."`,
+    `Edit ${targetFile} (expected_sha256 "${stubHash}") using apply_patch (kind "search_replace") to replace ${marker} with a JSON-encoded string.`,
+    `Both "search" and "replace" in apply_patch MUST be JSON STRINGS (escape inner quotes as \\"). NEVER pass a raw JSON object/map. Do NOT reply without calling apply_patch.`,
+    `Decoded root object MUST contain ONLY keys {"warehouses","holidays","events","transformId"} (NO expectedOutput/code/prototype keys).`,
+    `Abstract escaping shape (NOT a complete runnable input — replace every <...> placeholder): ${shapeExample}`,
+    `Per-kind allowed event keys ONLY (any extra key triggers REJECTED_SCHEMA):`,
+    `- ALLOCATE: eventId, kind, eventMinuteUtc, orderId, quantity (opt: sequence, policy)`,
+    `- RESERVE: eventId, kind, eventMinuteUtc, reservationId, orderId, quantity, ttlMinutes (opt: sequence, policy)`,
+    `- CONFIRM_RESERVATION: eventId, kind, eventMinuteUtc, reservationId (opt: sequence, enforceCutoff; omit orderId & quantity)`,
+    `- RELEASE_RESERVATION: eventId, kind, eventMinuteUtc, reservationId (opt: sequence, quantity; omit orderId)`,
+    `- CANCEL: eventId, kind, eventMinuteUtc, orderId, quantity (opt: sequence, damagedQuantity, restockImmediately, warehouseOverrides)`,
+    `- RESTOCK: eventId, kind, eventMinuteUtc, orderId, warehouseId, quantity (opt: sequence, fromQuarantine)`,
+    `- EXPIRE_RESERVATIONS: eventId, kind, eventMinuteUtc (opt: sequence; omit orderId & quantity)`,
+    `Holiday allowed keys: id, startMinuteUtc, endMinuteUtc (opt: warehouseIds, overrideCutoffMinuteUtc, reason).`,
+    `Bounds: ${propertyId === "warehouse_reversal" ? "2" : "1-2"} warehouse(s) (initialStock 1..2), <=2 holidays, 1-4 events (quantity 1..2), transformId="${propertyId}".`,
+    `Target untested transition: ${obligation.pair} (boundary=${obligation.boundary} [${targetMinuteHint}], stockBucket=${obligation.stockBucket}, fields=${obligation.observedFields.join(",")}).`,
+    `Include prerequisite setup events when needed (e.g. RESERVE before RELEASE/CONFIRM, ALLOCATE before CANCEL, CANCEL before RESTOCK). Call apply_patch ONCE, then reply "Done."`,
   ].join("\n");
   return { stubContent, prompt };
 }
@@ -1671,19 +1667,29 @@ function buildTirionShiftPromptAndStub(
   const relImport = `../${site.relPath.replace(/\.ts$/, ".js")}`;
   const srcText = fs.readFileSync(path.join(repoDir, site.relPath), "utf8");
   const lines = srcText.split(/\r?\n/);
-  let startLine = Math.max(1, site.line - 12);
+  let sigLine: number | null = null;
   for (let ln = site.line; ln >= Math.max(1, site.line - 60); ln -= 1) {
     if (/^export\s+(?:async\s+)?(?:function|class)\s+/.test(lines[ln - 1] ?? "")) {
-      startLine = ln;
+      sigLine = ln;
       break;
     }
   }
-  const endLine = Math.min(lines.length, site.line + 6);
-  const snippet = lines
-    .slice(startLine - 1, endLine)
-    .map((l, idx) => `${startLine + idx}: ${l}`)
-    .slice(0, 32)
-    .join("\n");
+  const winStart = Math.max(1, site.line - 12);
+  const winEnd = Math.min(lines.length, site.line + 6);
+  const snippetLines: string[] = [];
+  if (sigLine !== null && sigLine < winStart) {
+    const headerEnd = Math.min(sigLine + 4, winStart - 1);
+    for (let ln = sigLine; ln <= headerEnd; ln += 1) {
+      snippetLines.push(`${ln}: ${lines[ln - 1] ?? ""}`);
+    }
+    if (headerEnd + 1 < winStart) {
+      snippetLines.push(`// ... (${winStart - headerEnd - 1} lines omitted) ...`);
+    }
+  }
+  for (let ln = winStart; ln <= winEnd; ln += 1) {
+    snippetLines.push(`${ln}: ${lines[ln - 1] ?? ""}`);
+  }
+  const snippet = snippetLines.slice(0, 32).join("\n");
 
   const marker = 'test("replace_me", () => { assert.ok(true); });';
   const stubContent = [
@@ -1705,7 +1711,7 @@ function buildTirionShiftPromptAndStub(
     `Call functions via targetModule.<name>, use assert.deepEqual for objects/arrays, provide complete object literals, and avoid .skip, as any, or empty catch.`,
     propertyGuidance,
     `Exact current file content of ${targetFile}:\n${stubContent}`,
-    `Read-only source context (${site.relPath}:${startLine}-${endLine}):\n${snippet}`,
+    `Read-only source context (${site.relPath}, target line ${site.line}):\n${snippet}`,
   ].join("\n");
   return { stubContent, prompt };
 }

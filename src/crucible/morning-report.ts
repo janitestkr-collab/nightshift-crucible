@@ -493,10 +493,17 @@ export function buildMorningReportModel(
             : Array.isArray(r.reasons) && r.reasons.length > 0
               ? r.reasons.map(String).join("; ")
               : ev.error ?? `Rejected at stage ${ev.role}`;
+        const rawTarget =
+          (typeof r.selectedTargetId === "string" && r.selectedTargetId.trim().length > 0 ? r.selectedTargetId : null) ??
+          (typeof r.targetId === "string" && r.targetId.trim().length > 0 ? r.targetId : null) ??
+          (typeof r.siteId === "string" && r.siteId.trim().length > 0 ? r.siteId : null) ??
+          r.targetKey ??
+          ev.itemId?.slice(0, 8) ??
+          "item";
         autopsies.push({
           seq: ev.seq,
           utcTime: formatUtcClock(ev.utc),
-          targetKey: sanitizePublicText(String(r.targetKey ?? r.siteId ?? ev.itemId?.slice(0, 8) ?? "item")),
+          targetKey: sanitizePublicText(String(rawTarget)),
           stage: ev.role,
           reason: summarizeAutopsyReason(reasonRaw),
         });
@@ -587,7 +594,7 @@ export function buildMorningReportModel(
       headline: `Held candidate ${firstAutopsy.targetKey} at ${firstAutopsy.stage} stage`,
       whyLine: firstAutopsy.reason,
       syntheticMutationLabel: null,
-      reproCommand: `node dist/src/crucible/runner.js audit --run-id ${runId}`,
+      reproCommand: `node dist/src/crucible/runner.js audit --run-id ${runId} --state-dir <local-state-dir>`,
       candidateSha: null,
       gateStatus: "HOLD_REJECTED",
       jsonlSeq: firstAutopsy.seq,
@@ -603,7 +610,7 @@ export function buildMorningReportModel(
       headline: "0 violations or pending code patches to review at 07:00 AM",
       whyLine: `Evaluated ${mutationsEvaluated} mutation(s), ${witnesses.length} transition witness(es), and ${oracleStreamsChecked.toLocaleString("en-US")} oracle stream(s) with 0 anomalies.`,
       syntheticMutationLabel: null,
-      reproCommand: `node dist/src/crucible/runner.js audit --run-id ${runId}`,
+      reproCommand: `node dist/src/crucible/runner.js audit --run-id ${runId} --state-dir <local-state-dir>`,
       candidateSha: null,
       gateStatus: "CLEAN_ZERO",
       jsonlSeq: events.length > 0 ? events[events.length - 1].seq : null,
@@ -816,7 +823,7 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
             ${fr.syntheticMutationLabel ? `<p class="featured-synth">${escapeHtml(fr.syntheticMutationLabel)}</p>` : ""}
           </div>
           <div class="featured-actions">
-            <button type="button" class="btn-outline btn-copy" data-copy="${escapeHtml(fr.reproCommand)}">Copy repro command</button>
+            <button type="button" class="btn-outline btn-copy" data-copy="${escapeHtml(fr.reproCommand)}">${fr.category === "USEFUL_HOLD" || fr.category === "HONEST_ZERO" ? "Copy ledger audit command" : "Copy repro command"}</button>
           </div>
         </div>
         <details class="row-details">
@@ -825,7 +832,8 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
             <span>Gate: <code>${escapeHtml(fr.gateStatus)}</code></span>
             ${fr.candidateSha ? `<span>Candidate SHA: <code>${escapeHtml(fr.candidateSha.slice(0, 12))}</code></span>` : ""}
             ${fr.jsonlSeq !== null ? `<span>JSONL seq: <code>#${fr.jsonlSeq}</code></span>` : ""}
-            <span>Repro: <code>${escapeHtml(fr.reproCommand)}</code></span>
+            <span>${fr.category === "USEFUL_HOLD" || fr.category === "HONEST_ZERO" ? "Ledger audit (not individual replay)" : "Repro"}: <code>${escapeHtml(fr.reproCommand)}</code></span>
+            ${fr.category === "USEFUL_HOLD" || fr.category === "HONEST_ZERO" ? `<span>Note: Full ledger audit requires the private gitignored SQLite DB and <code>HEAD === ${escapeHtml(model.baseSha.slice(0, 12))}</code> (on a fresh clone without the DB, inspect <code>runs/${escapeHtml(model.runId)}.jsonl</code>${fr.jsonlSeq !== null ? ` seq #${fr.jsonlSeq}` : ""}).</span>` : ""}
             <span>${escapeHtml(fr.expectedVsObserved)}</span>
             ${fr.eventTrace.length > 0 ? `<span>Trace: <code>${escapeHtml(fr.eventTrace.join(" -> "))}</code></span>` : ""}
             ${fr.diffPreview ? `<pre class="diff-preview">${escapeHtml(fr.diffPreview)}</pre>` : ""}

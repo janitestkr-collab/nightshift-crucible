@@ -93,7 +93,7 @@ npm run cli -- --warehouses <warehouses.json> --events <events.jsonl>
 
 `npm run judge` verifies crash-recovery, 4-gate anti-cheat checking, and ledger invariants with zero model dependencies. To run the full local LLM + Tirion integration:
 
-1. Start local Ollama bound to loopback (`127.0.0.1:11434`) with a local coder model (for example `ns-coder` built from `qwen2.5-coder:3b`; for tight host-RAM laptops we set `LLAMA_ARG_CACHE_RAM=0`, `LLAMA_ARG_LOAD_MODE=none`, `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0`, `OLLAMA_CONTEXT_LENGTH=10240`, `OLLAMA_KEEP_ALIVE=5m`, and `OLLAMA_NO_CLOUD=1`, which reduced `llama-server` working set from `2,264 MB` plus an unbounded `8,192 MiB` prompt cache down to `~401 MB` flat with `37/37` layers on a 4 GB Vulkan GPU):
+1. Start local Ollama bound to loopback (`127.0.0.1:11434`) with a local coder model (for example `ns-coder` built from `qwen2.5-coder:3b`; for low-RAM hosts you can disable the default host-RAM prompt cache and mmap via `LLAMA_ARG_CACHE_RAM=0`, `LLAMA_ARG_LOAD_MODE=none`, `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0`, `OLLAMA_CONTEXT_LENGTH=10240`, `OLLAMA_KEEP_ALIVE=5m`, and `OLLAMA_NO_CLOUD=1`):
    ```bash
    ollama serve
    ```
@@ -118,7 +118,7 @@ npm run cli -- --warehouses <warehouses.json> --events <events.jsonl>
 
 ### Verified Unattended Shift Run (`runs/shift-20261218-865dd7b5.jsonl`)
 
-Before archiving the raw run log and briefing report in `runs/`, the shift executed continuously in a single epoch on pinned `baseSha` `dc1c23bd69963a6c6d3508fd137451a26e820026` (`--oracle-slices 360 --streams-per-slice 200000`, `pilot-exclusions.json` excluding `3` pilot witness transitions and `2` pilot mutation sites from prior live 5-case A/B pilot runs where the 3B AI arm evaluated as honest `FALLBACK` against the rule baseline despite `5/5` valid Omega triage calls):
+Before archiving the raw run log and briefing report in `runs/`, the shift executed continuously in a single epoch on pinned `baseSha` `dc1c23bd69963a6c6d3508fd137451a26e820026` (`--oracle-slices 360 --streams-per-slice 200000`, with `pilot-exclusions.json` excluding `3` pilot witness transitions and `2` pilot mutation sites from prior local pilot runs; those separate pilot JSON files are kept outside this repository, and the resulting `469`-item post-exclusion queue is recorded directly in `runs/shift-20261218-865dd7b5.jsonl`):
 
 | Metric | Verified Value |
 |---|---|
@@ -128,12 +128,12 @@ Before archiving the raw run log and briefing report in `runs/`, the shift execu
 | Restarts / Human Inputs / Max Gap | `0` / `0` / `2.489 s` (limit `< 300 s`) |
 | Ledger Audit (`audit` at `baseSha`) | `passed: true`, `shiftEligible: true`, `hashChainValid: true`, `extraStartAfterDone: 0`, `jsonlMatchesDb: true`, `jsonlNoLocalPaths: true` |
 | Queue Accounting | `469 / 469` (`395 DONE`, `74 REJECTED`, `0 QUARANTINED`, `0 ACTIVE`) |
-| Baseline Mutation Score (per-site) | `107 killed / 170 scored` (`62.9%`) across `86` disjoint batches (`1` `typeError` batch excluded from denominator) |
+| Baseline Mutation Score (per-site) | `107 killed / 170 scored` (`62.9%`) across `86` disjoint batches (`172` unique sites; `1` `typeError` batch excluded from denominator) |
 | Tirion Edits & Gate Outcomes | `11 / 72` clean `apply_patch` diffs (`8` mutation tests: `5` stopped at `FIX_INTEGRITY`, `3` compiled & passed all baseline tests before Gate 4 `KILL_PROOF` rejected them as placebo tests on `src/domain/validation.ts:20, 24, 138`; `3` witness JSONs: `2` `REJECTED_SCHEMA`, `1` `REJECTED_UNREACHABLE`); **`0` code patches promoted** (`main` untouched) |
 | Cross-Property Oracle Slices | `360` disjoint slices × `200,000` streams = **`72,000,000` streams** (`288,000,000` invariants, `12,000,000` oracle comparisons, **`0` anomalies**) |
-| Log Artifact / Host RAM | `10,992` events (`12,681,798 B` JSONL), `373` heartbeats, free RAM `4.62–7.80 GB` (`>= 4.0 GB` floor) |
+| Log Artifact / Host RAM | `10,992` events (`12,681,798 B` LF JSONL), `373` heartbeats, free RAM `4.62–7.80 GB` (`>= 4.0 GB` floor) |
 
-*Note on `mainUnchanged`: `npm run audit` checked `HEAD === dc1c23b` with exit `0` immediately after the shift completed, before the follow-up archive commit added `runs/shift-20261218-865dd7b5.jsonl` and `runs/morning-report.html` (plus a per-site mutation counting fix and UI layout polish in `src/crucible/morning-report.ts` used to render the archived HTML).*
+*Note on `mainUnchanged` & follow-up fixes: `npm run audit` checked `HEAD === dc1c23b` with exit `0` against the private local SQLite ledger immediately after the shift completed, before the archive commits added `runs/shift-20261218-865dd7b5.jsonl` and `runs/morning-report.html`. Follow-up fixes to `src/crucible/morning-report.ts` (per-site mutation counting, `selectedTargetId` attribution, ledger-audit button wording, and layout polish) were used to render the archived HTML, and follow-up prompt-template fixes in `src/crucible/crew.ts` (per-kind witness schema keys and target-line context preservation) were committed after `dc1c23b` without altering the archived shift log.*
 
 ### Coverage & LCOV Generation
 
