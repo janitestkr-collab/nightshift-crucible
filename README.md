@@ -71,7 +71,7 @@ Restarting an already completed `<UUID>` executes `0` new work (`"alreadyComplet
 
 ## 2. Target Product: Deterministic Order Allocator CLI
 
-The hardened domain library (`src/domain/`, `src/cli/`) processes JSONL order events (`ALLOCATE`, `RESERVE`, `CONFIRM_RESERVATION`, `RELEASE_RESERVATION`, `CANCEL`, `EXPIRE_RESERVATIONS`) against warehouse stock and UTC-minute cutoff/holiday schedules:
+The hardened domain library (`src/domain/`, `src/cli/`) processes JSONL order events (`ALLOCATE`, `RESERVE`, `CONFIRM_RESERVATION`, `RELEASE_RESERVATION`, `CANCEL`, `RESTOCK`, `EXPIRE_RESERVATIONS`) against warehouse stock and UTC-minute cutoff/holiday schedules:
 
 - **Integer UTC minutes & integer quantities**, deterministic warehouse tie-breaking by ascending warehouse ID.
 - **Cutoff boundary rule:** order is eligible strictly before cutoff (`orderMinuteUtc < cutoffMinuteUtc`).
@@ -93,7 +93,7 @@ npm run cli -- --warehouses <warehouses.json> --events <events.jsonl>
 
 `npm run judge` verifies crash-recovery, 4-gate anti-cheat checking, and ledger invariants with zero model dependencies. To run the full local LLM + Tirion integration:
 
-1. Start local Ollama bound to loopback (`127.0.0.1:11434`) with a local coder model (for example `ns-coder` built from `qwen2.5-coder:3b` with `num_ctx 16384`):
+1. Start local Ollama bound to loopback (`127.0.0.1:11434`) with a local coder model (for example `ns-coder` built from `qwen2.5-coder:3b`; for tight host-RAM laptops we set `LLAMA_ARG_CACHE_RAM=0`, `LLAMA_ARG_LOAD_MODE=none`, `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0`, `OLLAMA_CONTEXT_LENGTH=10240`, `OLLAMA_KEEP_ALIVE=5m`, and `OLLAMA_NO_CLOUD=1`, which reduced `llama-server` working set from `2,264 MB` plus an unbounded `8,192 MiB` prompt cache down to `~401 MB` flat with `37/37` layers on a 4 GB Vulkan GPU):
    ```bash
    ollama serve
    ```
@@ -105,7 +105,7 @@ npm run cli -- --warehouses <warehouses.json> --events <events.jsonl>
    ```bash
    node dist/src/crucible/runner.js pilot --run-id <PILOT_UUID> --offline-only
    ```
-4. Run an autonomous shift (`shift` auto-loads `<stateDir>/pilot-exclusions.json` when present, or accepts `--pilot-exclusions <path>` to exclude all pilot-measured targets). The shift queue alternates disjoint M1–M5 mutation triage slices and bounded reachable untested transition witness obligations, followed by disjoint 50k-stream oracle slices:
+4. Run an autonomous shift (`shift` auto-loads `<stateDir>/pilot-exclusions.json` when present, or accepts `--pilot-exclusions <path>` to exclude all pilot-measured targets). The shift queue alternates disjoint M1–M5 mutation triage slices and bounded reachable untested transition witness obligations, followed by disjoint oracle slices (configurable via `--oracle-slices` and `--streams-per-slice`, defaulting to `60` slices × `50,000` streams):
    ```bash
    npm run shift -- --run-id <UUID>
    npm run calibrate -- --run-id <UUID>
@@ -115,6 +115,25 @@ npm run cli -- --warehouses <warehouses.json> --events <events.jsonl>
    node dist/src/crucible/runner.js replay-witness --run-id <UUID> --item-id <ITEM_ID>
    node dist/src/crucible/runner.js check-candidate --run-id <UUID> --item-id <ITEM_ID>
    ```
+
+### Verified Unattended Shift Run (`runs/shift-20261218-865dd7b5.jsonl`)
+
+Before archiving the raw run log and briefing report in `runs/`, the shift executed continuously in a single epoch on pinned `baseSha` `dc1c23bd69963a6c6d3508fd137451a26e820026` (`--oracle-slices 360 --streams-per-slice 200000`, `pilot-exclusions.json` excluding `3` pilot witness transitions and `2` pilot mutation sites from prior live 5-case A/B pilot runs where the 3B AI arm evaluated as honest `FALLBACK` against the rule baseline despite `5/5` valid Omega triage calls):
+
+| Metric | Verified Value |
+|---|---|
+| Run ID / Base SHA | `shift-20261218-865dd7b5` / `dc1c23bd69963a6c6d3508fd137451a26e820026` |
+| Window (UTC) | `2026-12-17T20:43:19.862Z` to `2026-12-18T05:54:14.483Z` |
+| Active Work / Wall Span | **`31,969.718 s` (`8h 52m`)** / `33,054.621 s` (`9h 10m`) |
+| Restarts / Human Inputs / Max Gap | `0` / `0` / `2.489 s` (limit `< 300 s`) |
+| Ledger Audit (`audit` at `baseSha`) | `passed: true`, `shiftEligible: true`, `hashChainValid: true`, `extraStartAfterDone: 0`, `jsonlMatchesDb: true`, `jsonlNoLocalPaths: true` |
+| Queue Accounting | `469 / 469` (`395 DONE`, `74 REJECTED`, `0 QUARANTINED`, `0 ACTIVE`) |
+| Baseline Mutation Score (per-site) | `107 killed / 170 scored` (`62.9%`) across `86` disjoint batches (`1` `typeError` batch excluded from denominator) |
+| Tirion Edits & Gate Outcomes | `11 / 72` clean `apply_patch` diffs (`8` mutation tests: `5` stopped at `FIX_INTEGRITY`, `3` compiled & passed all baseline tests before Gate 4 `KILL_PROOF` rejected them as placebo tests on `src/domain/validation.ts:20, 24, 138`; `3` witness JSONs: `2` `REJECTED_SCHEMA`, `1` `REJECTED_UNREACHABLE`); **`0` code patches promoted** (`main` untouched) |
+| Cross-Property Oracle Slices | `360` disjoint slices × `200,000` streams = **`72,000,000` streams** (`288,000,000` invariants, `12,000,000` oracle comparisons, **`0` anomalies**) |
+| Log Artifact / Host RAM | `10,992` events (`12,681,798 B` JSONL), `373` heartbeats, free RAM `4.62–7.80 GB` (`>= 4.0 GB` floor) |
+
+*Note on `mainUnchanged`: `npm run audit` checked `HEAD === dc1c23b` with exit `0` immediately after the shift completed, before the follow-up archive commit added `runs/shift-20261218-865dd7b5.jsonl` and `runs/morning-report.html` (plus a per-site mutation counting fix and UI layout polish in `src/crucible/morning-report.ts` used to render the archived HTML).*
 
 ### Coverage & LCOV Generation
 

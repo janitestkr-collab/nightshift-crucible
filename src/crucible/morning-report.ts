@@ -293,9 +293,23 @@ export function buildMorningReportModel(
     if (ev.phase === "DONE" && ev.role === "scout") {
       scoutExecuted = true;
       if (r.kind === "mutation" && typeof r.scoutStatus === "string") {
-        mutationsEvaluated += 1;
-        if (r.scoutStatus === "killed") mutationsKilled += 1;
-        else if (r.scoutStatus === "survived") mutationsSurvived += 1;
+        const hasKilledArr = Array.isArray(r.scoutKilledSiteIds);
+        const hasSurvivedArr = Array.isArray(r.scoutSurvivedSiteIds);
+        if (hasKilledArr || hasSurvivedArr) {
+          const killedCnt = hasKilledArr
+            ? (r.scoutKilledSiteIds as unknown[]).filter((x) => typeof x === "string").length
+            : 0;
+          const survivedCnt = hasSurvivedArr
+            ? (r.scoutSurvivedSiteIds as unknown[]).filter((x) => typeof x === "string").length
+            : 0;
+          mutationsKilled += killedCnt;
+          mutationsSurvived += survivedCnt;
+          mutationsEvaluated += killedCnt + survivedCnt;
+        } else {
+          mutationsEvaluated += 1;
+          if (r.scoutStatus === "killed") mutationsKilled += 1;
+          else if (r.scoutStatus === "survived") mutationsSurvived += 1;
+        }
       } else if (r.kind === "oracle_slice" && r.sliceResult && typeof r.sliceResult === "object") {
         const sr = r.sliceResult as Record<string, unknown>;
         oracleStreamsChecked += Number(sr.streamsChecked ?? 0);
@@ -508,7 +522,11 @@ export function buildMorningReportModel(
   const confirmedViolation = witnesses.find((w) => w.verified && w.witnessStatus === "VIOLATION_CONFIRMED" && w.reproCount >= 2);
   const firstCandidate = candidates[0];
   const firstGapWitness = witnesses.find((w) => w.verified && w.witnessStatus === "GAP_CLOSED");
-  const firstAutopsy = autopsies[0];
+  const firstAutopsy =
+    autopsies.find((a) => a.stage === "verify" && /KILL_PROOF/i.test(a.reason)) ??
+    autopsies.find((a) => a.stage === "verify" && /REJECTED_UNREACHABLE|REJECTED_SCHEMA/i.test(a.reason)) ??
+    autopsies.find((a) => a.stage === "verify" && /FIX_INTEGRITY/i.test(a.reason)) ??
+    autopsies[0];
 
   let featuredReview: MorningFeaturedReview;
   if (confirmedViolation) {
@@ -630,7 +648,7 @@ export function buildMorningReportModel(
 
   return {
     runId,
-    shortRunId: runId.slice(0, 8),
+    shortRunId: runId.length <= 28 ? runId : runId.slice(0, 28),
     mode,
     baseSha,
     startUtc,
@@ -844,7 +862,7 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
           <article class="autopsy-item">
             <div class="autopsy-item__meta">
               <time class="mono-time">${escapeHtml(a.utcTime)}</time>
-              <span class="autopsy-stage">${escapeHtml(a.stage)} · ${escapeHtml(a.targetKey)}</span>
+              <span class="autopsy-stage" title="${escapeHtml(a.targetKey)}">${escapeHtml(a.stage)} · ${escapeHtml(a.targetKey.length > 16 ? a.targetKey.slice(0, 16) : a.targetKey)}</span>
             </div>
             <p class="autopsy-item__reason">${escapeHtml(a.reason)}</p>
           </article>`
@@ -1047,7 +1065,7 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
     }
 
     .kpi-value {
-      font-size: clamp(20px, 2vw, 26px);
+      font-size: clamp(18px, 1.55vw, 22px);
       font-weight: 700;
       letter-spacing: -0.025em;
       line-height: 1.2;
@@ -1395,6 +1413,10 @@ export function renderMorningReportHtml(model: MorningReportModel): string {
       font-family: var(--mono);
       font-size: 11.5px;
       color: var(--ink-secondary);
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
 
     .autopsy-item__reason {
