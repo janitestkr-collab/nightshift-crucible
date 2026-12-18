@@ -15,6 +15,7 @@ import {
   type MutationRunResult,
   type MutationSite,
 } from "./mutator.js";
+import { compareCodeUnits } from "./utils.js";
 
 export interface RunnerOptions {
   readonly rootDir: string;
@@ -46,7 +47,7 @@ export function listDomainTargetFiles(rootDir: string): string[] {
   };
   walk(path.join(rootDir, "src", "domain"));
   walk(path.join(rootDir, "src", "cli"));
-  return files.sort();
+  return files.sort(compareCodeUnits);
 }
 
 export function selectStratifiedSample(sites: readonly MutationSite[], sampleSize: number): MutationSite[] {
@@ -250,7 +251,7 @@ export function runMutationCohort(
         : fs
             .readdirSync(testDir)
             .filter((name) => name.endsWith(".test.js") && !name.startsWith("crucible-"))
-            .sort()
+            .sort(compareCodeUnits)
             .map((name) => path.join(testDir, name))
     );
 

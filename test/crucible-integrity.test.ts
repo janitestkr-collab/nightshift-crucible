@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -11,6 +11,7 @@ import type { AddressInfo } from "node:net";
 import {
   CRUCIBLE_POLICY_HASH,
   buildStaticCrucibleWorkflowDefinition,
+  buildTirionWitnessPromptAndStub,
   discoverRepresentativeJudgeSites,
   dispatchOmegaTriage,
   executeItemThroughOmegaCrew,
@@ -52,6 +53,17 @@ import {
   type VerificationPlan,
 } from "../src/crucible/verifier.js";
 import { runFulfillmentBatch } from "../src/domain/engine.js";
+import { readSonarConfigFromEnv } from "../src/crucible/sonar.js";
+import {
+  compareCodeUnits,
+  parseTapResultLine,
+  resolveExecutable,
+  resolveGitExe,
+  resolveTaskkillExe,
+  stripTapDirective,
+  stripTrailingSlashes,
+  trimDashes,
+} from "../src/crucible/utils.js";
 
 const ROOT_DIR = process.cwd();
 const TMP_PARENT = path.resolve(process.env.CRUCIBLE_TMP_DIR ?? os.tmpdir());
@@ -2648,6 +2660,142 @@ test("Property contract & runtime selective-input kill proof: rejects constant-c
       fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 });
     } catch {
       // Best-effort cleanup
+    }
+  }
+});
+
+test("crucible utils: code-unit sort, canonicalHash parity, linear string/TAP helpers, and executable resolution", () => {
+  // 1) compareCodeUnits: strict UTF-16 code-unit order and canonicalHash byte parity
+  assert.equal(compareCodeUnits("B", "a"), -1);
+  assert.equal(compareCodeUnits("a", "B"), 1);
+  assert.equal(compareCodeUnits("same", "same"), 0);
+  const unsorted = ["a", "B", "_c", "Z"];
+  assert.deepEqual([...unsorted].sort(compareCodeUnits), ["B", "Z", "_c", "a"]);
+  const expectedDigest = createHash("sha256").update('{"B":2,"Z":4,"_c":3,"a":1}', "utf8").digest("hex");
+  assert.equal(canonicalHash({ a: 1, B: 2, _c: 3, Z: 4 }), expectedDigest);
+
+  // 2) trimDashes: exact leading/trailing dash removal in linear time
+  assert.equal(trimDashes("---abc---"), "abc");
+  assert.equal(trimDashes("-a--b-"), "a--b");
+  assert.equal(trimDashes("---"), "");
+  assert.equal(trimDashes(""), "");
+  assert.equal(trimDashes("plain"), "plain");
+  assert.equal(trimDashes(`${"-".repeat(5000)}seg${"-".repeat(5000)}`), "seg");
+
+  // 3) stripTrailingSlashes & Sonar hostUrl normalization
+  assert.equal(stripTrailingSlashes("https://sonarcloud.io///"), "https://sonarcloud.io");
+  assert.equal(stripTrailingSlashes("https://sonarcloud.io"), "https://sonarcloud.io");
+  assert.equal(stripTrailingSlashes("///"), "");
+  assert.equal(stripTrailingSlashes(""), "");
+  const sonarCfg = readSonarConfigFromEnv({
+    SONAR_PROJECT_KEY: "demo-key",
+    SONAR_TOKEN: "demo-token",
+    SONAR_HOST_URL: "http://127.0.0.1:9000///",
+  });
+  assert.ok(sonarCfg !== null);
+  assert.equal(sonarCfg.hostUrl, "http://127.0.0.1:9000");
+
+  // 4) parseTapResultLine: valid ok/not ok lines and every rejection branch
+  assert.deepEqual(parseTapResultLine("  ok 1 - basic test  "), { status: "ok", rawName: "basic test" });
+  assert.deepEqual(parseTapResultLine("not ok\t42\t-\tfailing - test # SKIP reason"), {
+    status: "not ok",
+    rawName: "failing - test # SKIP reason",
+  });
+  assert.equal(parseTapResultLine("# comment"), null);
+  assert.equal(parseTapResultLine("TAP version 13"), null);
+  assert.equal(parseTapResultLine("ok1 - missing ws1"), null);
+  assert.equal(parseTapResultLine("ok abc - missing digits"), null);
+  assert.equal(parseTapResultLine("ok 1- missing ws2"), null);
+  assert.equal(parseTapResultLine("ok 1 + wrong sep"), null);
+  assert.equal(parseTapResultLine("ok 1"), null);
+  assert.equal(parseTapResultLine("ok 1 -missing ws3"), null);
+  assert.equal(parseTapResultLine("ok 1 -   "), null);
+  assert.equal(parseTapResultLine("ok 1 - line\u2028sep"), null);
+  assert.equal(parseTapResultLine("ok 1 - line\u2029sep"), null);
+
+  // 5) stripTapDirective: exact case-insensitive \s+#\s+(SKIP|TODO).*$ stripping (ASCII tags only)
+  assert.equal(stripTapDirective("plain test"), "plain test");
+  assert.equal(stripTapDirective("my test # SKIP reason"), "my test");
+  assert.equal(stripTapDirective("my test   #   todo: later"), "my test");
+  assert.equal(stripTapDirective("my test # \u017fkip"), "my test # \u017fkip");
+  assert.equal(stripTapDirective("my test # sk\u0131p"), "my test # sk\u0131p");
+  assert.equal(stripTapDirective("my test # SKIP a\u2028b"), "my test # SKIP a\u2028b");
+  assert.equal(stripTapDirective("my test# SKIP no leading space"), "my test# SKIP no leading space");
+  assert.equal(stripTapDirective("my test #SKIP no trailing space"), "my test #SKIP no trailing space");
+  assert.equal(stripTapDirective("# SKIP leading hash"), "# SKIP leading hash");
+  assert.equal(stripTapDirective("my test #1 # comment # skip"), "my test #1 # comment");
+  assert.equal(stripTapDirective("my test # other"), "my test # other");
+  assert.equal(stripTapDirective("my test #"), "my test #");
+
+  // 6) resolveExecutable, resolveGitExe, resolveTaskkillExe across win32/linux/darwin/fallback
+  assert.equal(resolveExecutable(["", "/missing/a", "/found/b"], "fallback", (p) => p === "/found/b"), "/found/b");
+  assert.equal(resolveExecutable(["/missing/a"], "fallback", () => false), "fallback");
+  assert.equal(resolveExecutable([process.execPath], "fallback"), process.execPath);
+  assert.ok(resolveGitExe().length > 0);
+  assert.ok(resolveTaskkillExe().length > 0);
+
+  const pf = "/mock-program-files";
+  const pf86 = "/mock-program-files-x86";
+  const winGitCmd = path.join(pf, "Git", "cmd", "git.exe");
+  const winGitBin = path.join(pf, "Git", "bin", "git.exe");
+  const winGitX86Cmd = path.join(pf86, "Git", "cmd", "git.exe");
+  const winGitX86Bin = path.join(pf86, "Git", "bin", "git.exe");
+
+  assert.equal(resolveGitExe("win32", { ProgramFiles: pf }, (p) => p === winGitCmd), winGitCmd);
+  assert.equal(resolveGitExe("win32", { ProgramFiles: pf }, (p) => p === winGitBin), winGitBin);
+  assert.equal(resolveGitExe("win32", { "ProgramFiles(x86)": pf86 }, (p) => p === winGitX86Cmd), winGitX86Cmd);
+  assert.equal(resolveGitExe("win32", { "ProgramFiles(x86)": pf86 }, (p) => p === winGitX86Bin), winGitX86Bin);
+  assert.equal(resolveGitExe("win32", {}, () => false), "git");
+
+  assert.equal(resolveGitExe("linux", {}, (p) => p === "/usr/bin/git"), "/usr/bin/git");
+  assert.equal(resolveGitExe("linux", {}, (p) => p === "/usr/local/bin/git"), "/usr/local/bin/git");
+  assert.equal(resolveGitExe("linux", {}, () => false), "git");
+
+  assert.equal(resolveGitExe("darwin", {}, (p) => p === "/opt/homebrew/bin/git"), "/opt/homebrew/bin/git");
+  assert.equal(resolveGitExe("darwin", {}, () => false), "git");
+
+  const sysRoot = "/mock-system-root";
+  const winTaskkill = path.join(sysRoot, "System32", "taskkill.exe");
+  assert.equal(resolveTaskkillExe("win32", { SystemRoot: sysRoot }, (p) => p === winTaskkill), winTaskkill);
+  assert.equal(resolveTaskkillExe("win32", { SystemRoot: sysRoot }, () => false), "taskkill.exe");
+  assert.equal(resolveTaskkillExe("win32", {}, () => true), "taskkill.exe");
+  assert.equal(resolveTaskkillExe("linux", { SystemRoot: sysRoot }, () => true), "taskkill.exe");
+  assert.equal(resolveTaskkillExe("darwin", { SystemRoot: sysRoot }, () => true), "taskkill.exe");
+});
+
+test("buildTirionWitnessPromptAndStub: boundary hints match obligations.ts exact +/-1 minute semantics and precedence", () => {
+  const mkObligation = (boundary: "EXACT" | "BEFORE" | "AFTER" | "NONE") => ({
+    key: `ob-${boundary}`,
+    baseSha: "0".repeat(40),
+    label: `label-${boundary}`,
+    pair: "INIT->ALLOCATE:ALLOCATED",
+    boundary,
+    stockBucket: "EXACT" as const,
+    invariant: "conservation" as const,
+    observedFields: ["reason:ALLOCATED"],
+    missingEvidence: "untested boundary",
+    seedScenario: {
+      warehouses: [{ id: "WH-A", initialStock: 1, cutoffMinuteUtc: 600 }],
+      holidays: [],
+      events: [{ eventId: "e1", kind: "ALLOCATE" as const, eventMinuteUtc: 600, orderId: "o1", quantity: 1 }],
+      transformId: "conservation" as const,
+    },
+  });
+
+  for (const boundary of ["EXACT", "BEFORE", "AFTER", "NONE"] as const) {
+    const built = buildTirionWitnessPromptAndStub(mkObligation(boundary), "conservation", "witness-tmp/w.json");
+    assert.ok(built.prompt.includes("warehouse cutoffMinuteUtc"));
+    assert.ok(built.prompt.includes("holiday startMinuteUtc/endMinuteUtc/overrideCutoffMinuteUtc"));
+    assert.ok(built.prompt.includes("reservation expiry"));
+    assert.ok(built.prompt.includes("EXACT (b) > BEFORE (b - 1) > AFTER (b + 1) > NONE"));
+    if (boundary === "EXACT") {
+      assert.ok(built.prompt.includes("eventMinuteUtc === b"));
+    } else if (boundary === "BEFORE") {
+      assert.ok(built.prompt.includes("eventMinuteUtc === b - 1 (exact -1 min, not <= b - 2)"));
+    } else if (boundary === "AFTER") {
+      assert.ok(built.prompt.includes("eventMinuteUtc === b + 1 (exact +1 min, not >= b + 2)"));
+    } else {
+      assert.ok(built.prompt.includes("not within +/-1 min of any boundary b"));
     }
   }
 });

@@ -13,6 +13,7 @@ import { validateEvent, validateHolidayWindows, validateWarehouseList } from "..
 import { canonicalHash, canonicalJson } from "./ledger.js";
 import { copyDistWithoutSourceMaps } from "./mutator-runner.js";
 import { listDefaultBaselineTests } from "./verifier.js";
+import { compareCodeUnits } from "./utils.js";
 
 export type TimeBoundary = "BEFORE" | "EXACT" | "AFTER" | "NONE";
 export type StockBucket = "SHORT" | "EXACT" | "SURPLUS";
@@ -123,7 +124,7 @@ export function computeObligationKey(
   invariant: WitnessTransformId,
   observedFields: readonly string[]
 ): string {
-  const sortedFields = Array.from(new Set(observedFields)).sort();
+  const sortedFields = Array.from(new Set(observedFields)).sort(compareCodeUnits);
   return canonicalHash([baseSha, pair, boundary, stockBucket, invariant, sortedFields]);
 }
 
@@ -238,7 +239,7 @@ export function extractObservedTransitions(
       pair,
       boundary,
       stockBucket,
-      observedFields: Array.from(fields).sort(),
+      observedFields: Array.from(fields).sort(compareCodeUnits),
     });
 
     if (currEv.kind === "RESERVE" && (currDec.status === "RESERVED" || currDec.status === "PARTIAL")) {

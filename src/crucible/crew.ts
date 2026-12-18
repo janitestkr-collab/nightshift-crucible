@@ -31,6 +31,7 @@ import {
   type QueueItemState,
 } from "./ledger.js";
 import { evaluateSonarPromotionGate, readSonarConfigFromEnv, validAnalysisId } from "./sonar.js";
+import { resolveGitExe, resolveTaskkillExe, trimDashes } from "./utils.js";
 import {
   WITNESS_TRANSFORM_IDS,
   evaluateWitnessCandidate,
@@ -234,7 +235,7 @@ export interface TirionInvocationResult {
 function killProcessTreeWindows(pid: number): void {
   if (!Number.isInteger(pid) || pid <= 0) return;
   if (process.platform === "win32") {
-    spawnSync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], { windowsHide: true });
+    spawnSync(resolveTaskkillExe(), ["/PID", String(pid), "/T", "/F"], { windowsHide: true });
   } else {
     try {
       process.kill(pid, "SIGKILL");
@@ -257,7 +258,8 @@ export async function invokeTirionIsolated(opts: TirionInvocationOptions): Promi
   // Remove empty dir so `git worktree add` creates it cleanly.
   fs.rmSync(wtDir, { recursive: true, force: true });
 
-  const addRes = spawnSync("git", ["-C", opts.repoDir, "worktree", "add", "--detach", wtDir, opts.baseSha], {
+  const gitExe = resolveGitExe();
+  const addRes = spawnSync(gitExe, ["-C", opts.repoDir, "worktree", "add", "--detach", wtDir, opts.baseSha], {
     encoding: "utf8",
     windowsHide: true,
   });
@@ -467,8 +469,8 @@ export async function invokeTirionIsolated(opts: TirionInvocationOptions): Promi
     }
 
     // Collect modified and untracked files from isolated worktree (-uall -z expands untracked subdirs and avoids quoting)
-    const statusRes = spawnSync("git", ["-C", wtDir, "status", "--porcelain=v1", "-uall", "-z"], { encoding: "utf8", windowsHide: true });
-    const diffRes = spawnSync("git", ["-C", wtDir, "diff"], { encoding: "utf8", windowsHide: true });
+    const statusRes = spawnSync(gitExe, ["-C", wtDir, "status", "--porcelain=v1", "-uall", "-z"], { encoding: "utf8", windowsHide: true });
+    const diffRes = spawnSync(gitExe, ["-C", wtDir, "diff"], { encoding: "utf8", windowsHide: true });
     const changes: CandidateChange[] = [];
     const statusEntries = (statusRes.stdout ?? "").split("\0");
     for (let i = 0; i < statusEntries.length; i += 1) {
@@ -528,7 +530,7 @@ export async function invokeTirionIsolated(opts: TirionInvocationOptions): Promi
       error: ok ? null : conciseError,
     };
   } finally {
-    spawnSync("git", ["-C", opts.repoDir, "worktree", "remove", "--force", wtDir], { windowsHide: true });
+    spawnSync(gitExe, ["-C", opts.repoDir, "worktree", "remove", "--force", wtDir], { windowsHide: true });
     if (fs.existsSync(wtDir)) {
       fs.rmSync(wtDir, { recursive: true, force: true });
     }
@@ -585,14 +587,13 @@ export function buildTirionWitnessPromptAndStub(
   const marker = "__WITNESS_BODY__";
   const stubContent = `${marker}\n`;
   const stubHash = createHash("sha256").update(stubContent, "utf8").digest("hex");
-  const targetMinuteHint =
-    obligation.boundary === "BEFORE"
-      ? "strictly before cutoff/expiry"
-      : obligation.boundary === "AFTER"
-        ? "strictly after cutoff/expiry"
-        : obligation.boundary === "EXACT"
-          ? "equal to cutoff/expiry"
-          : "no cutoff/expiry boundary";
+  const boundaryHints: Record<WitnessObligation["boundary"], string> = {
+    EXACT: "eventMinuteUtc === b for some boundary b",
+    BEFORE: "eventMinuteUtc === b - 1 (exact -1 min, not <= b - 2) and not === any boundary b",
+    AFTER: "eventMinuteUtc === b + 1 (exact +1 min, not >= b + 2) and not === b or b - 1 for any boundary b",
+    NONE: "eventMinuteUtc not within +/-1 min of any boundary b",
+  };
+  const targetMinuteHint = boundaryHints[obligation.boundary];
   const shapeExample = `"{\\"warehouses\\":[{\\"id\\":\\"WH-A\\",\\"initialStock\\":<1|2>,\\"cutoffMinuteUtc\\":<int>}],\\"holidays\\":[],\\"events\\":[<1..4 event objects>],\\"transformId\\":\\"${propertyId}\\"}"`;
   const prompt = [
     `Edit ${targetFile} (expected_sha256 "${stubHash}") using apply_patch (kind "search_replace") to replace ${marker} with a JSON-encoded string.`,
@@ -609,7 +610,7 @@ export function buildTirionWitnessPromptAndStub(
     `- EXPIRE_RESERVATIONS: eventId, kind, eventMinuteUtc (opt: sequence; omit orderId & quantity)`,
     `Holiday allowed keys: id, startMinuteUtc, endMinuteUtc (opt: warehouseIds, overrideCutoffMinuteUtc, reason).`,
     `Bounds: ${propertyId === "warehouse_reversal" ? "2" : "1-2"} warehouse(s) (initialStock 1..2), <=2 holidays, 1-4 events (quantity 1..2), transformId="${propertyId}".`,
-    `Target untested transition: ${obligation.pair} (boundary=${obligation.boundary} [${targetMinuteHint}], stockBucket=${obligation.stockBucket}, fields=${obligation.observedFields.join(",")}).`,
+    `Target untested transition: ${obligation.pair} (boundary=${obligation.boundary} [${targetMinuteHint}]; boundaries b = warehouse cutoffMinuteUtc, holiday startMinuteUtc/endMinuteUtc/overrideCutoffMinuteUtc, reservation expiry; precedence EXACT (b) > BEFORE (b - 1) > AFTER (b + 1) > NONE, stockBucket=${obligation.stockBucket}, fields=${obligation.observedFields.join(",")}).`,
     `Include prerequisite setup events when needed (e.g. RESERVE before RELEASE/CONFIRM, ALLOCATE before CANCEL, CANCEL before RESTOCK). Call apply_patch ONCE, then reply "Done."`,
   ].join("\n");
   return { stubContent, prompt };
@@ -1532,7 +1533,7 @@ function sanitizePathsInText(repoDir: string, text: string): string {
 }
 
 function sanitizeBranchSegment(raw: string): string {
-  return raw.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "run";
+  return trimDashes(raw.replace(/[^A-Za-z0-9._-]+/g, "-")) || "run";
 }
 
 export interface LocalCandidateCommitResult {
@@ -1556,7 +1557,8 @@ export function commitCandidateToLocalBranch(params: {
   const wtDir = fs.mkdtempSync(path.join(params.tmpParentDir, "wt-cand-"));
   fs.rmSync(wtDir, { recursive: true, force: true });
 
-  const addRes = spawnSync("git", ["-C", params.repoDir, "worktree", "add", "--detach", wtDir, params.baseSha], {
+  const gitExe = resolveGitExe();
+  const addRes = spawnSync(gitExe, ["-C", params.repoDir, "worktree", "add", "--detach", wtDir, params.baseSha], {
     encoding: "utf8",
     windowsHide: true,
   });
@@ -1578,7 +1580,7 @@ export function commitCandidateToLocalBranch(params: {
       throw new Error("Cannot create candidate commit from 0 file changes.");
     }
 
-    const gitAdd = spawnSync("git", ["-C", wtDir, "add", "--", ...stagedRelPaths], {
+    const gitAdd = spawnSync(gitExe, ["-C", wtDir, "add", "--", ...stagedRelPaths], {
       encoding: "utf8",
       windowsHide: true,
     });
@@ -1586,11 +1588,11 @@ export function commitCandidateToLocalBranch(params: {
       throw new Error(`git add failed in candidate worktree: ${(gitAdd.stderr || gitAdd.stdout).slice(0, 240)}`);
     }
 
-    const diffRes = spawnSync("git", ["-C", wtDir, "diff", "--cached", "--no-color"], {
+    const diffRes = spawnSync(gitExe, ["-C", wtDir, "diff", "--cached", "--no-color"], {
       encoding: "utf8",
       windowsHide: true,
     });
-    const numstatRes = spawnSync("git", ["-C", wtDir, "diff", "--cached", "--numstat"], {
+    const numstatRes = spawnSync(gitExe, ["-C", wtDir, "diff", "--cached", "--numstat"], {
       encoding: "utf8",
       windowsHide: true,
     });
@@ -1611,7 +1613,7 @@ export function commitCandidateToLocalBranch(params: {
       GIT_COMMITTER_EMAIL: "crucible@local.invalid",
     });
     const commitRes = spawnSync(
-      "git",
+      gitExe,
       ["-C", wtDir, "commit", "--no-verify", "-m", `crucible(candidate): verified patch for ${params.targetKey}`],
       { encoding: "utf8", env: commitEnv, windowsHide: true }
     );
@@ -1619,7 +1621,7 @@ export function commitCandidateToLocalBranch(params: {
       throw new Error(`git commit failed in candidate worktree: ${(commitRes.stderr || commitRes.stdout).slice(0, 240)}`);
     }
 
-    const headRes = spawnSync("git", ["-C", wtDir, "rev-parse", "HEAD"], { encoding: "utf8", windowsHide: true });
+    const headRes = spawnSync(gitExe, ["-C", wtDir, "rev-parse", "HEAD"], { encoding: "utf8", windowsHide: true });
     if (headRes.status !== 0) {
       throw new Error(`Failed to resolve candidate HEAD SHA: ${headRes.stderr}`);
     }
@@ -1631,7 +1633,7 @@ export function commitCandidateToLocalBranch(params: {
     const runSeg = sanitizeBranchSegment(params.runId).slice(0, 12);
     const itemSeg = sanitizeBranchSegment(params.itemId).slice(0, 8);
     const candidateBranch = `crucible/cand-${runSeg}-${itemSeg}`;
-    const branchRes = spawnSync("git", ["-C", params.repoDir, "branch", "-f", candidateBranch, candidateHeadSha], {
+    const branchRes = spawnSync(gitExe, ["-C", params.repoDir, "branch", "-f", candidateBranch, candidateHeadSha], {
       encoding: "utf8",
       windowsHide: true,
     });
@@ -1648,7 +1650,7 @@ export function commitCandidateToLocalBranch(params: {
       deletedLines,
     };
   } finally {
-    spawnSync("git", ["-C", params.repoDir, "worktree", "remove", "--force", wtDir], { windowsHide: true });
+    spawnSync(gitExe, ["-C", params.repoDir, "worktree", "remove", "--force", wtDir], { windowsHide: true });
     if (fs.existsSync(wtDir)) {
       fs.rmSync(wtDir, { recursive: true, force: true });
     }
@@ -3226,7 +3228,7 @@ export async function executeItemThroughOmegaCrew(
   // ---- Stage 5: GATE (Fail-Closed SonarQube Cloud Gate + Base Immutability) ----
   const gateTool = makeStageTool("gate", "handover", "gate_check", async (inp) => {
     maybePauseAtCrashHook(ctx.crashHook, "mid-work", "gate", itemRow.idx);
-    const headRes = spawnSync("git", ["-C", ctx.repoDir, "rev-parse", "HEAD"], { encoding: "utf8", windowsHide: true });
+    const headRes = spawnSync(resolveGitExe(), ["-C", ctx.repoDir, "rev-parse", "HEAD"], { encoding: "utf8", windowsHide: true });
     const currentHeadSha = headRes.status === 0 ? headRes.stdout.trim() : "";
     const mainMatchesBase = headRes.status === 0 && currentHeadSha === ctx.baseSha;
 
