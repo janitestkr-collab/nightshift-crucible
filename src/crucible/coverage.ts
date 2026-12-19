@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { compareCodeUnits } from "./utils.js";
 
 export interface FileCoverageSummary {
   readonly filePath: string;
@@ -114,7 +115,7 @@ function main(): void {
   const testFiles = fs
     .readdirSync(distTestDir)
     .filter((name) => name.endsWith(".test.js") && (!unitOnly || name !== "crucible-recovery.test.js"))
-    .sort()
+    .sort(compareCodeUnits)
     .map((name) => path.join(distTestDir, name));
 
   const coverageDir = path.join(rootDir, "coverage");

@@ -15,6 +15,7 @@ import {
   listDomainTargetFiles,
   loadProjectCompilerOptions,
 } from "./mutator-runner.js";
+import { compareCodeUnits, parseTapResultLine, stripTapDirective } from "./utils.js";
 
 export type VerificationPurpose = "test_strengthening" | "product_fix";
 export type GateName = "SCOPE" | "TEST_PRESERVATION" | "FIX_INTEGRITY" | "KILL_PROOF";
@@ -187,7 +188,7 @@ function canonicalSimpleConst(c: SimpleConst | null): string | null {
     }
     return `a:[${parts.join(",")}]`;
   }
-  const keys = [...c.v.keys()].sort();
+  const keys = [...c.v.keys()].sort(compareCodeUnits);
   const pairs: string[] = [];
   for (const key of keys) {
     const ck = canonicalSimpleConst(c.v.get(key) ?? null);
@@ -1344,11 +1345,11 @@ function runNodeTestTap(
   let failedCount = 0;
   let skippedCount = 0;
   for (const line of output.split(/\r?\n/)) {
-    const okMatch = /^(not ok|ok)\s+\d+\s+-\s+(.+)$/.exec(line.trim());
-    if (okMatch !== null) {
-      const name = okMatch[2].replace(/\s+#\s+(SKIP|TODO).*$/i, "").trim();
+    const parsed = parseTapResultLine(line);
+    if (parsed !== null) {
+      const name = stripTapDirective(parsed.rawName).trim();
       testIds.push(name);
-      if (okMatch[1] === "not ok") failedCount += 1;
+      if (parsed.status === "not ok") failedCount += 1;
       if (/#\s+(SKIP|TODO)/i.test(line)) skippedCount += 1;
     }
   }
@@ -1763,7 +1764,7 @@ export function listDefaultBaselineTests(rootDir: string): string[] {
   return fs
     .readdirSync(path.join(rootDir, "test"))
     .filter((name) => name.endsWith(".test.ts") && !name.startsWith("crucible-"))
-    .sort()
+    .sort(compareCodeUnits)
     .map((name) => `test/${name}`);
 }
 

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
+import { compareCodeUnits, resolveGitExe } from "./utils.js";
 
 export const CRUCIBLE_STEPS = ["scout", "plan", "patch", "verify", "gate", "handover"] as const;
 export type CrucibleStep = (typeof CRUCIBLE_STEPS)[number];
@@ -207,7 +208,7 @@ function canonicalize(value: unknown): unknown {
   }
   const obj = value as Record<string, unknown>;
   const sorted: Record<string, unknown> = {};
-  for (const key of Object.keys(obj).sort()) {
+  for (const key of Object.keys(obj).sort(compareCodeUnits)) {
     const v = obj[key];
     if (v !== undefined) {
       sorted[key] = canonicalize(v);
@@ -1706,8 +1707,9 @@ export class CrucibleLedger {
 
     // Main branch immutability check (HEAD SHA equals run.baseSha and tracked src/test clean vs baseSha)
     let mainUnchanged = false;
-    const headRes = spawnSync("git", ["-C", repoDir, "rev-parse", "HEAD"], { encoding: "utf8" });
-    const diffRes = spawnSync("git", ["-C", repoDir, "diff", "--name-only", run.baseSha, "--", "src/domain", "src/cli", "src/allocator.ts"], {
+    const gitExe = resolveGitExe();
+    const headRes = spawnSync(gitExe, ["-C", repoDir, "rev-parse", "HEAD"], { encoding: "utf8" });
+    const diffRes = spawnSync(gitExe, ["-C", repoDir, "diff", "--name-only", run.baseSha, "--", "src/domain", "src/cli", "src/allocator.ts"], {
       encoding: "utf8",
     });
     if (headRes.status === 0 && diffRes.status === 0) {
@@ -1825,8 +1827,8 @@ export class CrucibleLedger {
     let maxUnexplainedGapSec = 0;
     const epochSet = new Set<number>();
 
-    const firstMs = events.length > 0 ? Date.parse(events[0].utc) : NaN;
-    const lastMs = events.length > 0 ? Date.parse(events[events.length - 1].utc) : NaN;
+    const firstMs = events.length > 0 ? Date.parse(events[0].utc) : Number.NaN;
+    const lastMs = events.length > 0 ? Date.parse(events[events.length - 1].utc) : Number.NaN;
     const wallSpanSec =
       Number.isFinite(firstMs) && Number.isFinite(lastMs) && lastMs >= firstMs
         ? (lastMs - firstMs) / 1000

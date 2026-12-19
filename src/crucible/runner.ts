@@ -60,6 +60,7 @@ import {
   type SonarConfig,
 } from "./sonar.js";
 import { listDefaultBaselineTests, verifyCandidate, type VerificationPlan } from "./verifier.js";
+import { compareCodeUnits, resolveGitExe } from "./utils.js";
 
 function parseArgValue(argv: readonly string[], flag: string): string | undefined {
   const idx = argv.indexOf(flag);
@@ -70,7 +71,7 @@ function parseArgValue(argv: readonly string[], flag: string): string | undefine
 }
 
 function getRepoBaseSha(repoDir: string): string {
-  const res = spawnSync("git", ["-C", repoDir, "rev-parse", "HEAD"], { encoding: "utf8", windowsHide: true });
+  const res = spawnSync(resolveGitExe(), ["-C", repoDir, "rev-parse", "HEAD"], { encoding: "utf8", windowsHide: true });
   if (res.status !== 0) {
     throw new Error(`Failed to resolve git HEAD in ${repoDir}: ${res.stderr}`);
   }
@@ -857,7 +858,7 @@ async function runCalibration(argv: readonly string[]): Promise<void> {
       const testJsPaths = fs
         .readdirSync(testDir)
         .filter((name) => name.endsWith(".test.js") && !name.startsWith("crucible-"))
-        .sort()
+        .sort(compareCodeUnits)
         .map((name) => path.join(testDir, name));
 
       for (let i = 0; i < sample30.length; i += 1) {

@@ -1,3 +1,5 @@
+import { stripTrailingSlashes } from "./utils.js";
+
 export type SonarGateStatus = "OK" | "ERROR" | "NONE" | "NOT_COMPUTED" | "WARN" | "UNAVAILABLE";
 
 export interface SonarConfig {
@@ -79,7 +81,7 @@ export function readSonarConfigFromEnv(env: NodeJS.ProcessEnv = process.env): So
   if (!projectKey || !token) {
     return null;
   }
-  const hostUrl = (env.SONAR_HOST_URL?.trim() || "https://sonarcloud.io").replace(/\/+$/, "");
+  const hostUrl = stripTrailingSlashes(env.SONAR_HOST_URL?.trim() || "https://sonarcloud.io");
   const pullRequest = env.SONAR_PR?.trim() || undefined;
   const branch = pullRequest ? undefined : env.SONAR_BRANCH?.trim() || "main";
   return {
@@ -100,7 +102,7 @@ function buildRefQuery(config: SonarConfig): Record<string, string> {
 }
 
 function buildUrl(hostUrl: string, apiPath: string, params: Record<string, string>): string {
-  const url = new URL(apiPath, `${hostUrl.replace(/\/+$/, "")}/`);
+  const url = new URL(apiPath, `${stripTrailingSlashes(hostUrl)}/`);
   for (const [k, v] of Object.entries(params)) {
     url.searchParams.set(k, v);
   }

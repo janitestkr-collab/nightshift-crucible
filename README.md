@@ -1,9 +1,12 @@
 # NightShift Crucible
 
+[![Quality Gate Status](https://sonarcloud.io/api/project_badges/measure?project=janitestkr-collab_nightshift-crucible&metric=alert_status)](https://sonarcloud.io/project/overview?id=janitestkr-collab_nightshift-crucible)
+
 An autonomous overnight mutation-hardening and verification harness built in TypeScript on **Omega** (`@future-agi/omega-core`, `@future-agi/omega-sdk`, `@future-agi/omega-memory`), **Tirion CLI**, and **SonarQube Cloud** (fail-closed promotion gate), targeting a standalone deterministic UTC-minute order fulfillment allocator.
 
 - **License:** MIT (`LICENSE`)
 - **Runtime:** Node.js 24+ (built-in `node:sqlite`, `node:test`, `--experimental-test-coverage`)
+- **SonarQube Cloud:** [Project Overview (`janitestkr-collab_nightshift-crucible`)](https://sonarcloud.io/project/overview?id=janitestkr-collab_nightshift-crucible)
 - **Cost & Privacy:** `$0.00`, 100% local inference via Ollama loopback (`127.0.0.1:11434/v1`) and Tirion CLI in isolated git worktrees; offline runs make zero external network requests.
 
 ---
@@ -200,7 +203,7 @@ This verifies that combined `src/domain/` + `src/cli/` line coverage is `>= 80%`
 ## 5. Honest Scope & Known Limits
 
 - **Deterministic judge path vs. full LLM shift:** `npm run judge` runs without Ollama or Tirion to make crash-recovery and 4-gate verification reproducible on any machine (`auditRun.passed === true`, `shiftEligible === false`). End-to-end local model triage, pilot exclusion, and Tirion worktree editing are exercised separately via `npm run probe`, `pilot`, `npm run calibrate`, and `npm run shift`.
-- **OS measurement boundary:** The 17/17 hard-kill crash-recovery matrix (`test/crucible-recovery.test.ts`: 5 crash hooks x 3 repetitions + completed-run restart + concurrent-runner rejection) was measured on Windows using `taskkill.exe /PID <PID> /T /F`. POSIX `kill -9` uses `process.kill(pid, "SIGKILL")` on the same code path but was not directly measured on a Linux/macOS host during development.
+- **OS measurement boundary:** The 17/17 crash-recovery matrix (`test/crucible-recovery.test.ts`: 5 crash hooks x 3 repetitions + completed-run restart + concurrent-runner rejection) was measured on both Windows (using `taskkill.exe /PID <PID> /T /F` where hard termination applies) and Linux `ubuntu-latest` GitHub Actions CI run `#50242337780` (attempt 1: `166/166` PASS, `17/17` recovery cases on Linux using `SIGKILL` where hard termination applies, `domainAndCli 95.42%` `2,313/2,424`, `overallSrc 84.37%` `14,796/17,537`). macOS remains unmeasured.
 - **Subprocess cleanup:** On Windows, `taskkill /T /F` terminates the full child tree; on POSIX systems, orphaned grandchildren depend on OS process-group isolation.
 - **External side-effect boundary:** Exact once-only invocation of an external CLI cannot be mathematically guaranteed if the host loses power mid-call. If a `patch` step dies after writing `external.invoked` and before recording a valid `RECEIVED` receipt, resume quarantines the item rather than re-invoking Tirion blindly.
 - **Local hardware budget:** Unattended `shift` mode monitors host memory and halts cleanly (`HOLD`) if free RAM drops below `4.0 GB`. SQLite state (`.crucible-state/`) and raw logs (`runs/`) are gitignored by default.
